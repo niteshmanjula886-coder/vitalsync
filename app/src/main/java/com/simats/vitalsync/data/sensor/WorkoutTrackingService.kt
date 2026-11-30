@@ -82,6 +82,7 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
     private var sessionStartTimeString: String = ""
     private var activeUuid: String = ""
     private var activeUserWeightKg: Float = 70.0f
+    private var activeMovingSeconds: Int = 0
 
     init {
         stepDetectorSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
@@ -101,6 +102,50 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
         }
     }
 
+    fun prepareWorkout(
+        activityType: String,
+        targetType: String,
+        targetMinutes: Int,
+        targetDistanceKm: Float,
+        userWeightKg: Float = 70.0f
+    ) {
+        if (_telemetry.value.isTracking) return
+        activeUserWeightKg = if (userWeightKg > 20f) userWeightKg else 70.0f
+        val isCycling = activityType.equals("Cycling", ignoreCase = true)
+        val defaultPace = if (isCycling) "0.0 km/h" else "--'--\""
+        val isDistance = targetType.equals("Distance", ignoreCase = true)
+        val remFormatted = if (isDistance) {
+            String.format(Locale.US, "%.1f km remaining", targetDistanceKm)
+        } else {
+            "${targetMinutes}m remaining"
+        }
+        _telemetry.update {
+            it.copy(
+                activityType = activityType,
+                targetType = targetType.lowercase(),
+                targetMinutes = targetMinutes,
+                targetDistanceKm = targetDistanceKm,
+                durationSeconds = 0,
+                formattedDuration = "00:00",
+                steps = 0,
+                distanceKm = 0.0f,
+                caloriesBurned = 0,
+                avgPace = defaultPace,
+                currentPace = defaultPace,
+                currentSpeedKmH = 0.0f,
+                avgSpeedKmH = 0.0f,
+                isTracking = false,
+                isPaused = false,
+                isAutoPaused = false,
+                progressRatio = 0.0f,
+                progressPercent = 0,
+                remainingFormatted = remFormatted,
+                routeCoordinates = emptyList()
+            )
+        }
+        startLocationUpdates()
+    }
+
     fun startWorkout(
         activityType: String,
         targetType: String,
@@ -116,9 +161,11 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
         sessionStartTimeString = dateFormat.format(Date(startTimestamp))
         initialStepCounterValue = null
         activeUserWeightKg = if (userWeightKg > 20f) userWeightKg else 70.0f
+        activeMovingSeconds = 0
 
         val isCycling = activityType.equals("Cycling", ignoreCase = true)
-        val defaultPace = if (isCycling) "0.0 km/h" else "--:-- /km"
+        val defaultPace = if (isCycling) "0.0 km/h" else "--'--\""
+        val defaultCurrentPace = if (isCycling) "0.0 km/h" else "--'--\""
         val prevTelemetry = _telemetry.value
 
         val initialTargetDist = if (prevTelemetry.targetLatitude != null && prevTelemetry.targetLongitude != null &&
@@ -145,10 +192,13 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
             distanceKm = 0.0f,
             caloriesBurned = 0,
             avgPace = defaultPace,
+            currentPace = defaultCurrentPace,
             currentSpeedKmH = 0.0f,
             avgSpeedKmH = 0.0f,
             isTracking = true,
             isPaused = false,
+            isAutoPaused = false,
+            isAutoPauseEnabled = prevTelemetry.isAutoPauseEnabled,
             progressRatio = 0.0f,
             progressPercent = 0,
             remainingFormatted = if (targetType.equals("Distance", ignoreCase = true)) {
@@ -173,9 +223,10 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
             isTargetReached = initialTargetDist != null && initialTargetDist <= prevTelemetry.targetRadiusMeters
         )
 
-        if (isCycling) {
-            startCyclingTracking()
-        } else {
+        // Always activate real-time GPS tracking for Cycling, Walking, and Running!
+        startLocationUpdates()
+
+        if (!isCycling) {
             // Walking & Running: Register Step Detector and Accelerometer peak detector fallback
             stepDetectorSensor?.let {
                 sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST)
@@ -192,9 +243,9 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
     }
 
     /**
-     * Real-time GPS tracking for Cycling using Google Fused Location Provider Client.
+     * Real-time GPS tracking for Cycling, Walking, and Running using Google Fused Location Provider Client.
      */
-    fun startCyclingTracking() {
+    fun startLocationUpdates() {
         if (_telemetry.value.isTracking) {
             accumulatedDistanceMeters = 0.0
             previousLocation = null
@@ -209,7 +260,7 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
         val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
         if (!hasFine && !hasCoarse) {
-            Log.w("GPS", "Location permissions missing for cycling tracking")
+            Log.w("GPS", "Location permissions missing for route tracking")
             currentGpsStatus = GpsSignalStatus.NO_PERMISSION
             _telemetry.update { it.copy(gpsSignalStatus = GpsSignalStatus.NO_PERMISSION) }
             return
@@ -248,7 +299,7 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
                 1000L // 1-second cadence
             ).apply {
                 setMinUpdateIntervalMillis(500L)
-                setMinUpdateDistanceMeters(0.5f) // Sensitive to cycling movement
+                setMinUpdateDistanceMeters(0.5f) // Sensitive to movement
             }.build()
 
             locationCallback = object : LocationCallback() {
@@ -266,8 +317,6 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
                     if (!deviceLocEnabled) {
                         stopLocationUpdates()
                     } else {
-                        // Location is ON in settings. Even if availability.isLocationAvailable is temporarily false
-                        // while searching for satellite fix indoors or warming up, do not detach callback or mark DISABLED.
                         if (currentGpsStatus == GpsSignalStatus.DISABLED || currentGpsStatus == GpsSignalStatus.NO_PERMISSION) {
                             currentGpsStatus = GpsSignalStatus.SEARCHING
                             _telemetry.update { it.copy(gpsSignalStatus = GpsSignalStatus.SEARCHING) }
@@ -291,6 +340,11 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
             startFallbackLocationUpdates()
         }
     }
+
+    /**
+     * Backward-compatible alias for cycling callers.
+     */
+    fun startCyclingTracking() = startLocationUpdates()
 
     private fun handleNewLocation(location: Location) {
         val current = _telemetry.value
@@ -373,20 +427,36 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
             0.0f
         }
 
-        // 3. Accumulate Displacement (Distance) & Append to Route with Jitter and Teleport Filter
+        // 3. Smart Auto-Pause when stationary
+        val isAutoPauseOn = _telemetry.value.isAutoPauseEnabled
+        if (isAutoPauseOn && current.isTracking && !current.isPaused) {
+            if (currentSpeedKmh < 0.6f) {
+                _telemetry.update { it.copy(isAutoPaused = true) }
+            } else if (currentSpeedKmh >= 1.0f) {
+                _telemetry.update { it.copy(isAutoPaused = false) }
+            }
+        }
+
+        // 4. Accumulate Displacement (Distance) & Append to Route with Jitter and Teleport Filter
         var validPointAdded = false
+        val isCycling = current.activityType.equals("Cycling", ignoreCase = true)
+        val maxSpeedMps = if (isCycling) 25f else 10f // 10 m/s (~36 km/h) max for walk/run, 25 m/s (~90 km/h) for cycling
+        val minMoveMeters = if (isCycling) 1.0f else 0.8f
+
         if (prev != null) {
-            val isAccurate = accuracy <= 35f
-            val isNotTeleport = (deltaMeters / timeDeltaSecs) < 25f // <= 90 km/h jump threshold
-            val isSignificantMove = deltaMeters >= 1.0f // ignore sub-meter noise
+            val isAccurate = accuracy <= 25f // Filter out noisy/low-accuracy jumps > 25m accuracy
+            val isNotTeleport = (deltaMeters / timeDeltaSecs) < maxSpeedMps
+            val isSignificantMove = deltaMeters >= minMoveMeters // ignore sub-meter noise
 
             if (isAccurate && isNotTeleport && isSignificantMove) {
                 accumulatedDistanceMeters += deltaMeters.toDouble()
                 validPointAdded = true
             }
         } else {
-            // First fix: add initial starting coordinate
-            validPointAdded = true
+            // First fix: add initial starting coordinate if within 30m accuracy
+            if (accuracy <= 30f) {
+                validPointAdded = true
+            }
         }
 
         if (validPointAdded) {
@@ -405,8 +475,12 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
         previousLocation = location
         lastLocationTimestamp = nowTime
 
-        // 4. Update reactive state
-        updateCyclingTelemetry(location, accuracy, newStatus)
+        // 5. Update reactive state based on activity type
+        if (isCycling) {
+            updateCyclingTelemetry(location, accuracy, newStatus)
+        } else {
+            updateWalkingRunningTelemetry(location, accuracy, newStatus)
+        }
     }
 
     private fun startFallbackLocationUpdates() {
@@ -622,53 +696,133 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
                         }
                     }
 
-                    val newSecs = current.durationSeconds + 1
-                    _telemetry.update {
-                        it.copy(
-                            durationSeconds = newSecs,
-                            formattedDuration = formatDuration(newSecs)
-                        )
-                    }
+                    // Smart auto-pause: do not advance elapsed duration when stationary if auto-pause is enabled
+                    if (!current.isAutoPaused) {
+                        val newSecs = current.durationSeconds + 1
+                        _telemetry.update {
+                            it.copy(
+                                durationSeconds = newSecs,
+                                formattedDuration = formatDuration(newSecs)
+                            )
+                        }
 
-                    if (current.activityType.equals("Cycling", ignoreCase = true)) {
-                        updateCyclingTelemetry()
-                    } else {
-                        updateWalkingRunningMetrics(newSecs, current.steps)
+                        // Determine if user is actively moving (>= 1.0 km/h or recent cadence steps)
+                        val isCycling = current.activityType.equals("Cycling", ignoreCase = true)
+                        val isMoving = if (isCycling) {
+                            currentSpeedKmh >= 1.5f
+                        } else {
+                            currentSpeedKmh >= 1.0f || (System.currentTimeMillis() - lastStepTimestamp < 2000L && currentSpeedKmh >= 0.5f)
+                        }
+
+                        if (isMoving) {
+                            activeMovingSeconds++
+                        }
+
+                        if (isCycling) {
+                            updateCyclingTelemetry()
+                        } else {
+                            updateWalkingRunningTelemetry()
+                        }
                     }
                 }
             }
         }
     }
 
-    private fun updateWalkingRunningMetrics(seconds: Int, rawSteps: Int) {
+    /**
+     * Updates walking/running telemetry stateflow reactively upon GPS fix, step detection, and timer tick.
+     */
+    private fun updateWalkingRunningTelemetry(
+        latestLoc: Location? = null,
+        accuracy: Float = 0f,
+        gpsStatus: GpsSignalStatus = currentGpsStatus
+    ) {
         val current = _telemetry.value
+        if (!current.isTracking || current.activityType.equals("Cycling", ignoreCase = true)) return
+
+        val seconds = current.durationSeconds
         val isRunning = current.activityType.equals("Running", ignoreCase = true)
 
-        val distKm = if (rawSteps > 0) {
-            if (isRunning) (rawSteps * 1.05f) / 1000.0f else (rawSteps * 0.76f) / 1000.0f
+        val gpsDistKm = if (accumulatedDistanceMeters > 0.0) {
+            (accumulatedDistanceMeters / 1000.0).toFloat()
         } else {
             0.0f
         }
-        val calBurned = if (rawSteps > 0) {
-            val calPerStep = 0.04f * (activeUserWeightKg / 70.0f).coerceIn(0.7f, 1.6f)
-            (rawSteps * calPerStep).toInt().coerceAtLeast(1)
+        val stepDistKm = if (current.steps > 0) {
+            if (isRunning) (current.steps * 1.05f) / 1000.0f else (current.steps * 0.76f) / 1000.0f
+        } else {
+            0.0f
+        }
+        val distKm = if (gpsDistKm > 0.005f) gpsDistKm else stepDistKm
+
+        val effectiveCurrentSpeed = if (!current.isPaused && !current.isAutoPaused && currentSpeedKmh > 0f) currentSpeedKmh else 0.0f
+
+        // Current Pace: formatted as MM'SS" /km when moving (>= 1.0 km/h), "--'--"" when stationary/paused
+        val currentPaceStr = if (effectiveCurrentSpeed >= 1.0f) {
+            val secPerKm = (3600f / effectiveCurrentSpeed).toInt().coerceIn(120, 1800)
+            val m = secPerKm / 60
+            val s = secPerKm % 60
+            String.format(Locale.US, "%d'%02d\" /km", m, s)
+        } else {
+            "--'--\""
+        }
+
+        // Average Pace: only compute and display numeric pace once active moving distance >= 0.05 km (50m) and activeMovingSeconds > 0
+        // Use active moving time divided by valid distance (activeMovingSeconds / distKm)
+        // Guard / clamp unrealistic outlier values (slower than 30'00" /km or faster than 2'00" /km)
+        val avgPaceStr = if (distKm >= 0.05f && activeMovingSeconds > 0) {
+            val secPerKm = (activeMovingSeconds / distKm).toInt()
+            if (secPerKm in 120..1800) {
+                val m = secPerKm / 60
+                val s = secPerKm % 60
+                String.format(Locale.US, "%d'%02d\" /km", m, s)
+            } else if (secPerKm > 1800) {
+                "--'--\""
+            } else {
+                "2'00\" /km"
+            }
+        } else {
+            "--'--\""
+        }
+
+        val durationHours = seconds / 3600f
+        val activeMovingHours = activeMovingSeconds / 3600f
+        val avgSpeedKmh = if (activeMovingHours > 0f && distKm >= 0.05f) {
+            (distKm / activeMovingHours)
+        } else if (durationHours > 0f && distKm > 0.005f) {
+            (distKm / durationHours)
+        } else {
+            0.0f
+        }
+
+        val met = if (isRunning) {
+            when {
+                effectiveCurrentSpeed <= 1.0f -> 2.0f
+                effectiveCurrentSpeed < 8.0f -> 7.0f
+                effectiveCurrentSpeed < 10.0f -> 9.0f
+                effectiveCurrentSpeed < 12.0f -> 11.0f
+                else -> 12.5f
+            }
+        } else {
+            when {
+                effectiveCurrentSpeed <= 1.0f -> 1.5f
+                effectiveCurrentSpeed < 4.0f -> 3.3f
+                effectiveCurrentSpeed < 5.5f -> 3.8f
+                else -> 5.0f
+            }
+        }
+
+        val caloriesBurned = if (distKm > 0.005f || current.steps > 20 || seconds > 60) {
+            val calFromMet = ((met * 3.5f * activeUserWeightKg / 200f) * (seconds / 60f)).toInt()
+            val calFromSteps = if (current.steps > 0) (current.steps * 0.04f * (activeUserWeightKg / 70f)).toInt() else 0
+            maxOf(calFromMet, calFromSteps).coerceAtLeast(1)
         } else {
             0
         }
 
-        val paceStr = if (distKm > 0.005f && seconds > 0) {
-            val secPerKm = (seconds / distKm).toInt()
-            val m = secPerKm / 60
-            val s = secPerKm % 60
-            String.format(Locale.US, "%02d:%02d /km", m, s)
-        } else {
-            "--:-- /km"
-        }
-
-        val targetType = current.targetType
-        val targetMin = current.targetMinutes
         val targetDist = current.targetDistanceKm
-        val isDistanceTarget = targetType.equals("distance", ignoreCase = true)
+        val targetMin = current.targetMinutes
+        val isDistanceTarget = current.targetType.equals("distance", ignoreCase = true)
 
         val progressPct = if (isDistanceTarget) {
             if (targetDist > 0f) ((distKm / targetDist) * 100).toInt().coerceIn(0, 100) else 0
@@ -685,15 +839,41 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
             "${formatDuration(remSecs)} remaining"
         }
 
+        val lat = latestLoc?.latitude ?: current.currentLatitude
+        val lng = latestLoc?.longitude ?: current.currentLongitude
+        val bearing = if (latestLoc?.hasBearing() == true) latestLoc.bearing else current.currentBearing
+
+        val routeSnapshot = synchronized(activeRoutePoints) {
+            activeRoutePoints.toList()
+        }
+
         _telemetry.update {
-            it.copy(
-                steps = rawSteps,
+            val base = it.copy(
                 distanceKm = distKm,
-                caloriesBurned = calBurned,
-                avgPace = paceStr,
+                caloriesBurned = caloriesBurned,
+                currentPace = currentPaceStr,
+                avgPace = avgPaceStr,
+                currentSpeedKmH = effectiveCurrentSpeed,
+                avgSpeedKmH = avgSpeedKmh,
                 progressRatio = progressRatio,
                 progressPercent = progressPct,
-                remainingFormatted = remainingFormatted
+                remainingFormatted = remainingFormatted,
+                currentLatitude = lat,
+                currentLongitude = lng,
+                currentBearing = bearing,
+                gpsAccuracyMeters = if (accuracy > 0f) accuracy else it.gpsAccuracyMeters,
+                gpsSignalStatus = gpsStatus,
+                routeCoordinates = routeSnapshot
+            )
+            if (latestLoc != null) applyTargetProgress(base, latestLoc) else base
+        }
+    }
+
+    fun setAutoPauseEnabled(enabled: Boolean) {
+        _telemetry.update {
+            it.copy(
+                isAutoPauseEnabled = enabled,
+                isAutoPaused = if (!enabled) false else it.isAutoPaused
             )
         }
     }
@@ -706,7 +886,7 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
     fun resumeWorkout() {
         previousLocation = null
         lastLocationTimestamp = System.currentTimeMillis()
-        _telemetry.update { it.copy(isPaused = false) }
+        _telemetry.update { it.copy(isPaused = false, isAutoPaused = false) }
     }
 
     fun finishWorkout(): CompletedWorkoutData {
@@ -736,7 +916,7 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
             distanceKm = finalState.distanceKm,
             caloriesBurned = finalState.caloriesBurned,
             avgPace = finalState.avgPace,
-            trackingSource = if (finalState.activityType.equals("Cycling", ignoreCase = true)) "gps" else "phone_sensor",
+            trackingSource = "gps",
             routeCoordinates = routeSnapshot
         )
 
@@ -786,6 +966,7 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
             activeRoutePoints.clear()
         }
         accumulatedDistanceMeters = 0.0
+        activeMovingSeconds = 0
 
         val prevTelemetry = _telemetry.value
         _telemetry.update {
@@ -837,7 +1018,8 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
                 }
                 val delta = (totalSteps - (initialStepCounterValue ?: totalSteps)).coerceAtLeast(0)
                 if (delta > current.steps) {
-                    updateWalkingRunningMetrics(current.durationSeconds, delta)
+                    _telemetry.update { it.copy(steps = delta) }
+                    updateWalkingRunningTelemetry()
                 }
             }
             Sensor.TYPE_ACCELEROMETER -> {
@@ -851,7 +1033,8 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
     private fun onStepDetected() {
         val current = _telemetry.value
         val newSteps = current.steps + 1
-        updateWalkingRunningMetrics(current.durationSeconds, newSteps)
+        _telemetry.update { it.copy(steps = newSteps) }
+        updateWalkingRunningTelemetry()
     }
 
     private fun detectStepFromAccelerometer(values: FloatArray) {

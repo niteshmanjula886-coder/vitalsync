@@ -152,6 +152,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.BackHandler
 import com.simats.vitalsync.data.sensor.StepSensorManager
+import com.simats.vitalsync.data.sensor.WorkoutTrackingService
 import com.simats.vitalsync.data.local.SessionManager
 import com.simats.vitalsync.data.network.RetrofitClient
 import com.simats.vitalsync.data.model.ai.AiInsightResponse
@@ -2532,6 +2533,20 @@ class MainActivity : ComponentActivity() {
                                         val targetVal = if (targetGoalTabState == "Distance") targetGoalDistanceKmState.toInt() else targetGoalMinutesState
                                         val todayDate = repository.getTodayDateString()
 
+                                        val completedRoutes = WorkoutTrackingService.getInstance(applicationContext).telemetry.value.routeCoordinates
+                                        val routeJson = if (completedRoutes.isNotEmpty()) {
+                                            org.json.JSONArray().apply {
+                                                for (c in completedRoutes) {
+                                                    put(org.json.JSONObject().apply {
+                                                        put("lat", c.latitude)
+                                                        put("lng", c.longitude)
+                                                        put("spd", c.speedKmh)
+                                                        put("ts", c.timestamp)
+                                                    })
+                                                }
+                                            }.toString()
+                                        } else ""
+
                                         val record = ActivitySessionRecord(
                                             activityType = "Walking",
                                             durationSeconds = dur,
@@ -2543,7 +2558,8 @@ class MainActivity : ComponentActivity() {
                                             targetValue = targetVal,
                                             steps = steps,
                                             avgPace = pace,
-                                            trackingSource = "phone_sensor"
+                                            trackingSource = "gps",
+                                            routeCoordinatesJson = routeJson
                                         )
                                         repository.saveActivitySessionRecord(record)
                                         nutritionRefreshTrigger++
@@ -2561,7 +2577,7 @@ class MainActivity : ComponentActivity() {
                                                 sessionUuid = sessionUuid,
                                                 targetType = targetType,
                                                 targetValue = targetVal,
-                                                trackingSource = "phone_sensor",
+                                                trackingSource = "gps",
                                                 onComplete = {
                                                     vitalsViewModel.fetchSummary(email = currentEmail)
                                                     activityViewModel.loadSummary(email = currentEmail)
@@ -2588,6 +2604,20 @@ class MainActivity : ComponentActivity() {
                                         val targetVal = if (targetGoalTabState == "Distance") targetGoalDistanceKmState.toInt() else targetGoalMinutesState
                                         val todayDate = repository.getTodayDateString()
 
+                                        val latestCoords = WorkoutTrackingService.getInstance(applicationContext).telemetry.value.routeCoordinates
+                                        val routeJson = if (latestCoords.isNotEmpty()) {
+                                            org.json.JSONArray().apply {
+                                                for (c in latestCoords) {
+                                                    put(org.json.JSONObject().apply {
+                                                        put("lat", c.latitude)
+                                                        put("lng", c.longitude)
+                                                        put("spd", c.speedKmh)
+                                                        put("ts", c.timestamp)
+                                                    })
+                                                }
+                                            }.toString()
+                                        } else ""
+
                                         val record = ActivitySessionRecord(
                                             activityType = "Running",
                                             durationSeconds = dur,
@@ -2599,7 +2629,8 @@ class MainActivity : ComponentActivity() {
                                             targetValue = targetVal,
                                             steps = steps,
                                             avgPace = pace,
-                                            trackingSource = "phone_sensor"
+                                            trackingSource = "gps",
+                                            routeCoordinatesJson = routeJson
                                         )
                                         repository.saveActivitySessionRecord(record)
                                         nutritionRefreshTrigger++
@@ -2617,7 +2648,7 @@ class MainActivity : ComponentActivity() {
                                                 sessionUuid = sessionUuid,
                                                 targetType = targetType,
                                                 targetValue = targetVal,
-                                                trackingSource = "phone_sensor",
+                                                trackingSource = "gps",
                                                 onComplete = {
                                                     vitalsViewModel.fetchSummary(email = currentEmail)
                                                     activityViewModel.loadSummary(email = currentEmail)

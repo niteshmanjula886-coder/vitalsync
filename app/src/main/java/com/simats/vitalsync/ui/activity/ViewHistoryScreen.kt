@@ -265,7 +265,7 @@ fun ViewHistoryScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(16.dp))
 
         // Empty State vs Live History Items List
         if (filteredRecords.isEmpty()) {

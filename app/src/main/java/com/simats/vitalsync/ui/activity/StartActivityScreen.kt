@@ -55,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.simats.vitalsync.data.ActivitySessionRecord
 import com.simats.vitalsync.data.ActivityStatsSummary
 import com.simats.vitalsync.ui.theme.CarbonDarkAccent
 import com.simats.vitalsync.ui.theme.CarbonDarkBackground
@@ -288,7 +289,7 @@ fun StartActivityScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
             // CHOOSE AN ACTIVITY Section
             SectionHeader(title = "CHOOSE AN ACTIVITY", isDark = isDark)

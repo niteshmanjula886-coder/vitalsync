@@ -190,7 +190,7 @@ fun WeeklyNutritionMealTrendSection(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(18.dp)
+                .padding(top = 20.dp, start = 18.dp, end = 18.dp, bottom = 18.dp)
         ) {
             // -----------------------------------------------------------------
             // 1. Header: Title, Subtitle & Weekly Adherence Badge
@@ -200,7 +200,7 @@ fun WeeklyNutritionMealTrendSection(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.Rounded.BarChart,
@@ -235,9 +235,11 @@ fun WeeklyNutritionMealTrendSection(
                 ) {
                     Text(
                         text = "$adherencePercent% Adherence",
-                        fontSize = 11.5.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (adherencePercent >= 60) VitalPrimaryMint else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (adherencePercent >= 60) VitalPrimaryMint else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -307,11 +309,18 @@ fun WeeklyNutritionMealTrendSection(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .padding(end = 8.dp)
+                ) {
                     Text(
                         text = "Daily Target: ",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        fontSize = if (selectedMetric == NutritionTrendMetric.OVERALL) 11.5.sp else 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
                     )
                     Text(
                         text = when (selectedMetric) {
@@ -319,9 +328,11 @@ fun WeeklyNutritionMealTrendSection(
                             NutritionTrendMetric.OVERALL -> "100% Macro Balance"
                             else -> "${currentTarget.toInt()}g"
                         },
-                        fontSize = 12.5.sp,
+                        fontSize = if (selectedMetric == NutritionTrendMetric.OVERALL) 11.5.sp else 12.5.sp,
                         fontWeight = FontWeight.Bold,
-                        color = VitalPrimaryMint
+                        color = VitalPrimaryMint,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
 
@@ -331,9 +342,11 @@ fun WeeklyNutritionMealTrendSection(
                         NutritionTrendMetric.OVERALL -> "${weeklyAvgForMetric.toInt()}% Compliance"
                         else -> String.format(Locale.US, "%.1fg", weeklyAvgForMetric)
                     },
-                    fontSize = 12.sp,
+                    fontSize = if (selectedMetric == NutritionTrendMetric.OVERALL) 11.5.sp else 12.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
 
@@ -606,7 +619,11 @@ fun WeeklyNutritionMealTrendSection(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                        ) {
                             Text(
                                 text = when (selectedMetric) {
                                     NutritionTrendMetric.CALORIES -> "${selectedDay.calories} / ${activeCalTarget} kcal"
@@ -615,19 +632,27 @@ fun WeeklyNutritionMealTrendSection(
                                     NutritionTrendMetric.FATS -> "${selectedDay.fatsG.toInt()} / ${activeFatTarget.toInt()}g fats"
                                     NutritionTrendMetric.OVERALL -> "${selectedVal.toInt()}% Overall Macro Adherence"
                                 },
-                                fontSize = 16.sp,
+                                fontSize = if (selectedMetric == NutritionTrendMetric.OVERALL) 14.sp else 15.5.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onBackground
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
+                            Spacer(modifier = Modifier.height(2.dp))
                             Text(
                                 text = if (selectedDay.mealsCount > 0) "${selectedDay.mealsCount} meals logged" else "Tap 'Log Meal' below to add",
-                                fontSize = 11.5.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
 
                         // Mini Macro Summary Chips
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             MacroChip(label = "P", value = "${selectedDay.proteinG.toInt()}g", color = Color(0xFF026C54))
                             MacroChip(label = "C", value = "${selectedDay.carbsG.toInt()}g", color = Color(0xFF0284C7))
                             MacroChip(label = "F", value = "${selectedDay.fatsG.toInt()}g", color = Color(0xFFD97706))
@@ -726,23 +751,30 @@ private fun MacroChip(
 ) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(7.dp))
             .background(color.copy(alpha = 0.12f))
             .padding(horizontal = 6.dp, vertical = 3.dp)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
             Text(
                 text = label,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
-                color = color
+                color = color,
+                maxLines = 1,
+                softWrap = false
             )
             Spacer(modifier = Modifier.width(3.dp))
             Text(
                 text = value,
                 fontSize = 10.5.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onBackground
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }

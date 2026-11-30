@@ -17,7 +17,8 @@ data class ActivitySessionRecord(
     val targetValue: Int = 45,
     val steps: Int = 0,
     val avgPace: String = "00:00 /km",
-    val trackingSource: String = "phone_sensor"
+    val trackingSource: String = "phone_sensor",
+    val routeCoordinatesJson: String = ""
 )
 
 data class ActivityStatsSummary(
@@ -205,7 +206,8 @@ class FitnessRepository private constructor(context: Context) {
                         targetValue = obj.optInt("targetValue", 45),
                         steps = obj.optInt("steps", 0),
                         avgPace = obj.optString("avgPace", "00:00 /km"),
-                        trackingSource = obj.optString("trackingSource", "phone_sensor")
+                        trackingSource = obj.optString("trackingSource", "phone_sensor"),
+                        routeCoordinatesJson = obj.optString("routeCoordinatesJson", "")
                     )
                 )
             }
@@ -232,6 +234,7 @@ class FitnessRepository private constructor(context: Context) {
                 put("steps", r.steps)
                 put("avgPace", r.avgPace)
                 put("trackingSource", r.trackingSource)
+                put("routeCoordinatesJson", r.routeCoordinatesJson)
             }
             array.put(obj)
         }
@@ -270,6 +273,7 @@ class FitnessRepository private constructor(context: Context) {
                 put("steps", r.steps)
                 put("avgPace", r.avgPace)
                 put("trackingSource", r.trackingSource)
+                put("routeCoordinatesJson", r.routeCoordinatesJson)
             }
             array.put(obj)
         }
