@@ -79,6 +79,9 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.simats.vitalsync.data.FitnessRepository
 import com.simats.vitalsync.data.SleepRecord
 import com.simats.vitalsync.data.local.SessionManager
@@ -113,6 +116,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.roundToInt
 
 @Composable
 fun SleepDetailScreen(
@@ -121,6 +125,7 @@ fun SleepDetailScreen(
     userEmail: String = "",
     targetSleepMinutes: Int = 480, // Default 8 Hours Daily Goal
     showAiInsights: Boolean = true,
+    refreshTrigger: Int = 0,
     onSleepLogged: () -> Unit = {},
     onBackClick: () -> Unit = {}
 ) {
@@ -199,6 +204,8 @@ fun SleepDetailScreen(
 
     var isRecordedSaved by remember { mutableStateOf(false) }
     var loggedDurationMinutes by remember { mutableIntStateOf(0) }
+    var loggedSleepScore by remember { mutableIntStateOf(0) }
+    var loggedDateString by remember { mutableStateOf(todayDate) }
     var loggedBedtime by remember { mutableStateOf<String?>(null) }
     var loggedWakeTime by remember { mutableStateOf<String?>(null) }
     var showResetDialog by remember { mutableStateOf(false) }
@@ -211,34 +218,6 @@ fun SleepDetailScreen(
     var bedtimeHour by remember { mutableIntStateOf(sleepSessionManager.getBedtimeReminderHour()) }
     var bedtimeMinute by remember { mutableIntStateOf(sleepSessionManager.getBedtimeReminderMinute()) }
     var bedtimeReminderMode by remember { mutableStateOf(sleepSessionManager.getBedtimeReminderMode()) }
-
-    // When background sleep session completes, update local UI state immediately
-    LaunchedEffect(liveSessionState.lastCompletedRecord) {
-        liveSessionState.lastCompletedRecord?.let { record ->
-            isRecordedSaved = true
-            loggedDurationMinutes = record.durationMinutes
-            loggedBedtime = record.bedtime
-            loggedWakeTime = record.wakeTime
-            parseFormattedTimeToHourMinute(record.bedtime)?.let { (h, m) ->
-                bedHour = h
-                bedMinute = m
-            }
-            parseFormattedTimeToHourMinute(record.wakeTime)?.let { (h, m) ->
-                wakeHour = h
-                wakeMinute = m
-            }
-            showSuccessToast = true
-            sleepHistory = (listOf(
-                SleepLogEntryDto(
-                    date = record.dateString,
-                    durationMinutes = record.durationMinutes,
-                    sleepScore = record.sleepScore,
-                    quality = record.qualityLabel
-                )
-            ) + sleepHistory.filterNot { it.date == record.dateString }).take(7)
-            onSleepLogged()
-        }
-    }
 
     fun buildNormalizedLocalHistory(): List<SleepLogEntryDto> {
         return repository.getRecentSleepRecords(limit = 7).map { rec ->
@@ -253,22 +232,68 @@ fun SleepDetailScreen(
         }
     }
 
-    // Load live sleep logs from backend (falling back cleanly to local records if offline)
-    LaunchedEffect(todayDate, resolvedUserId, resolvedEmail) {
-        // 1. Immediately flush any pending offline sleep logs if connection is available
-        sleepSessionManager.syncPendingSleepLogs(context)
-
-        // 2. Check local record for today; if empty, check the most recent completed sleep session (last night)
-        val localToday = repository.getSleepRecord(todayDate)
-        val activeLocalRecord = if (localToday != null && localToday.durationMinutes > 0) {
-            localToday
-        } else {
-            repository.getRecentSleepRecords(limit = 1).firstOrNull()?.takeIf { it.durationMinutes > 0 }
+    // When background sleep session completes, update local UI state immediately
+    LaunchedEffect(liveSessionState.lastCompletedRecord) {
+        liveSessionState.lastCompletedRecord?.let { record ->
+            isRecordedSaved = true
+            loggedDurationMinutes = record.durationMinutes
+            loggedSleepScore = if (record.sleepScore > 0) record.sleepScore else SleepColorStandards.deriveSleepScore(record.durationMinutes)
+            loggedDateString = record.dateString.ifBlank { todayDate }
+            loggedBedtime = record.bedtime
+            loggedWakeTime = record.wakeTime
+            parseFormattedTimeToHourMinute(record.bedtime)?.let { (h, m) ->
+                bedHour = h
+                bedMinute = m
+            }
+            parseFormattedTimeToHourMinute(record.wakeTime)?.let { (h, m) ->
+                wakeHour = h
+                wakeMinute = m
+            }
+            showSuccessToast = true
+            sleepHistory = mergeSleepHistory(
+                localEntries = buildNormalizedLocalHistory(),
+                remoteEntries = sleepHistory,
+                fallbackDate = todayDate
+            )
+            onSleepLogged()
         }
+    }
+
+    var resumeTick by remember { mutableIntStateOf(0) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasMicPermission = SleepAudioMonitor.hasRecordPermission(context)
+                resumeTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Load live sleep logs from local storage first (so 5-min naps & wakes appear immediately), then sync backend
+    LaunchedEffect(todayDate, resolvedUserId, resolvedEmail, refreshTrigger, resumeTick) {
+        // 1. Check local record for today (or newly completed session); if empty, check recent history
+        val localToday = repository.getSleepRecord(todayDate)
+        val activeLocalRecord = liveSessionState.lastCompletedRecord
+            ?: if (localToday != null && localToday.durationMinutes > 0) {
+                localToday
+            } else {
+                repository.getRecentSleepRecords(limit = 1).firstOrNull()?.takeIf { it.durationMinutes > 0 }
+            }
 
         if (activeLocalRecord != null && activeLocalRecord.durationMinutes > 0) {
             isRecordedSaved = true
             loggedDurationMinutes = activeLocalRecord.durationMinutes
+            loggedSleepScore = if (activeLocalRecord.sleepScore > 0) {
+                activeLocalRecord.sleepScore
+            } else {
+                SleepColorStandards.deriveSleepScore(activeLocalRecord.durationMinutes)
+            }
+            loggedDateString = activeLocalRecord.dateString.ifBlank { todayDate }
             loggedBedtime = activeLocalRecord.bedtime
             loggedWakeTime = activeLocalRecord.wakeTime
             parseFormattedTimeToHourMinute(activeLocalRecord.bedtime)?.let { (h, m) ->
@@ -282,10 +307,19 @@ fun SleepDetailScreen(
         } else {
             isRecordedSaved = false
             loggedDurationMinutes = 0
+            loggedSleepScore = 0
+            loggedDateString = todayDate
             loggedBedtime = null
             loggedWakeTime = null
         }
-        sleepHistory = buildNormalizedLocalHistory()
+        sleepHistory = mergeSleepHistory(
+            localEntries = buildNormalizedLocalHistory(),
+            remoteEntries = emptyList(),
+            fallbackDate = todayDate
+        )
+
+        // 2. Flush any pending offline sleep logs synchronously before querying backend detail
+        sleepSessionManager.syncPendingSleepLogsSuspend(context)
 
         try {
             val response = withContext(Dispatchers.IO) {
@@ -297,9 +331,16 @@ fun SleepDetailScreen(
             }
             val sleepPayload = if (response.isSuccessful) response.body()?.sleep else null
             if (sleepPayload != null) {
-                if (sleepPayload.durationMinutes > 0) {
+                val protectFreshLocal = liveSessionState.lastCompletedRecord?.dateString == todayDate ||
+                    sleepSessionManager.hasPendingSleepLogForDate(todayDate)
+
+                if (sleepPayload.durationMinutes > 0 && !protectFreshLocal) {
+                    val resolvedScore = if (sleepPayload.sleepScore > 0) sleepPayload.sleepScore else SleepColorStandards.deriveSleepScore(sleepPayload.durationMinutes)
+                    val recordDate = sleepPayload.date.ifBlank { todayDate }
                     isRecordedSaved = true
                     loggedDurationMinutes = sleepPayload.durationMinutes
+                    loggedSleepScore = resolvedScore
+                    loggedDateString = recordDate
                     loggedBedtime = sleepPayload.bedtime
                     loggedWakeTime = sleepPayload.wakeTime
                     parseFormattedTimeToHourMinute(sleepPayload.bedtime)?.let { (h, m) ->
@@ -311,21 +352,23 @@ fun SleepDetailScreen(
                         wakeMinute = m
                     }
                     val pres = SleepColorStandards.getPresentation(sleepPayload.durationMinutes)
-                    val recordDate = sleepPayload.date.ifBlank { todayDate }
                     repository.saveSleepRecord(
                         SleepRecord(
                             bedtime = sleepPayload.bedtime.ifBlank { formatTime12Hour(bedHour, bedMinute) },
                             wakeTime = sleepPayload.wakeTime.ifBlank { formatTime12Hour(wakeHour, wakeMinute) },
                             durationMinutes = sleepPayload.durationMinutes,
-                            sleepScore = if (sleepPayload.sleepScore > 0) sleepPayload.sleepScore else SleepColorStandards.deriveSleepScore(sleepPayload.durationMinutes),
+                            sleepScore = resolvedScore,
                             qualityLabel = pres.qualityLabel,
                             dateString = recordDate
-                        )
+                        ),
+                        commitSync = true
                     )
                 } else if (sleepPayload.durationMinutes <= 0 && activeLocalRecord != null && activeLocalRecord.durationMinutes > 0) {
                     // Server has no log yet, but local device has completed session -> preserve local display & upload to server
                     isRecordedSaved = true
                     loggedDurationMinutes = activeLocalRecord.durationMinutes
+                    loggedSleepScore = if (activeLocalRecord.sleepScore > 0) activeLocalRecord.sleepScore else SleepColorStandards.deriveSleepScore(activeLocalRecord.durationMinutes)
+                    loggedDateString = activeLocalRecord.dateString.ifBlank { todayDate }
                     loggedBedtime = activeLocalRecord.bedtime
                     loggedWakeTime = activeLocalRecord.wakeTime
                     coroutineScope.launch(Dispatchers.IO) {
@@ -345,18 +388,11 @@ fun SleepDetailScreen(
                         } catch (_: Exception) {}
                     }
                 }
-                val remoteHistory = sleepPayload.recentHistory
-                    .filter { it.durationMinutes > 0 }
-                    .map { item ->
-                        val pres = SleepColorStandards.getPresentation(item.durationMinutes)
-                        item.copy(
-                            sleepScore = if (item.sleepScore > 0) item.sleepScore else SleepColorStandards.deriveSleepScore(item.durationMinutes),
-                            quality = pres.qualityLabel
-                        )
-                    }
-                if (remoteHistory.isNotEmpty()) {
-                    sleepHistory = remoteHistory
-                }
+                sleepHistory = mergeSleepHistory(
+                    localEntries = buildNormalizedLocalHistory(),
+                    remoteEntries = sleepPayload.recentHistory,
+                    fallbackDate = todayDate
+                )
             }
         } catch (_: Exception) {
             // Keep locally cached history gracefully when offline
@@ -530,22 +566,34 @@ fun SleepDetailScreen(
             Column(modifier = Modifier.padding(20.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Start,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Bedtime,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = if (isDark) CarbonDarkPurpleAccent else qualityPresentation.badgeTextColor
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = qualityPresentation.qualityLabel,
-                        fontSize = 13.sp,
-                        color = if (isDark) CarbonDarkPurpleAccent else qualityPresentation.badgeTextColor,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bedtime,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = if (isDark) CarbonDarkPurpleAccent else qualityPresentation.badgeTextColor
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = qualityPresentation.qualityLabel,
+                            fontSize = 13.sp,
+                            color = if (isDark) CarbonDarkPurpleAccent else qualityPresentation.badgeTextColor,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    if (isRecordedSaved && displaySleepMinutes > 0) {
+                        val headerScore = if (loggedSleepScore > 0) loggedSleepScore else SleepColorStandards.deriveSleepScore(displaySleepMinutes)
+                        Text(
+                            text = "Score $headerScore",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isDark) CarbonDarkPurpleAccent else qualityPresentation.badgeTextColor
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -1560,20 +1608,19 @@ fun SleepDetailScreen(
                             qualityLabel = tierLabel,
                             dateString = todayDate
                         )
-                        repository.saveSleepRecord(record)
+                        repository.saveSleepRecord(record, commitSync = true)
                         isRecordedSaved = true
                         loggedDurationMinutes = manualCalculatedSleepMinutes
+                        loggedSleepScore = derivedScore
+                        loggedDateString = todayDate
                         loggedBedtime = formattedBedtime
                         loggedWakeTime = formattedWakeTime
                         showSuccessToast = true
-                        sleepHistory = (listOf(
-                            SleepLogEntryDto(
-                                date = todayDate,
-                                durationMinutes = manualCalculatedSleepMinutes,
-                                sleepScore = derivedScore,
-                                quality = tierLabel
-                            )
-                        ) + sleepHistory.filterNot { it.date == todayDate }).take(7)
+                        sleepHistory = mergeSleepHistory(
+                            localEntries = buildNormalizedLocalHistory(),
+                            remoteEntries = sleepHistory,
+                            fallbackDate = todayDate
+                        )
 
                         isSavingRemote = true
                         coroutineScope.launch {
@@ -1603,20 +1650,13 @@ fun SleepDetailScreen(
                                         )
                                     }
                                     val refreshedHist = if (refreshed.isSuccessful) {
-                                        refreshed.body()?.sleep?.recentHistory
-                                            ?.filter { it.durationMinutes > 0 }
-                                            ?.map { item ->
-                                                val p = SleepColorStandards.getPresentation(item.durationMinutes)
-                                                item.copy(
-                                                    sleepScore = if (item.sleepScore > 0) item.sleepScore else SleepColorStandards.deriveSleepScore(item.durationMinutes),
-                                                    quality = p.qualityLabel
-                                                )
-                                            }
-                                            ?: emptyList()
+                                        refreshed.body()?.sleep?.recentHistory ?: emptyList()
                                     } else emptyList()
-                                    if (refreshedHist.isNotEmpty()) {
-                                        sleepHistory = refreshedHist
-                                    }
+                                    sleepHistory = mergeSleepHistory(
+                                        localEntries = buildNormalizedLocalHistory(),
+                                        remoteEntries = refreshedHist,
+                                        fallbackDate = todayDate
+                                    )
                                     onSleepLogged()
                                 }
                             } catch (_: Exception) {
@@ -1759,7 +1799,17 @@ fun SleepDetailScreen(
 
         Spacer(modifier = Modifier.height(20.dp))
 
-        // Sleep Stages Bar Chart Card
+        // Sleep Stages Bar Chart Card (bound to active/saved session duration & audio disruptions)
+        val sessionSnoreCount = if (displaySleepMinutes > 0) reviewEvents.count { it.category == SleepAudioCategory.SNORING } else 0
+        val sessionTalkCount = if (displaySleepMinutes > 0) reviewEvents.count { it.category == SleepAudioCategory.DREAM_TALK } else 0
+        val sessionCoughCount = if (displaySleepMinutes > 0) reviewEvents.count { it.category == SleepAudioCategory.COUGHING } else 0
+        val stageBreakdown = remember(displaySleepMinutes, sessionSnoreCount, sessionCoughCount) {
+            computeSleepStageBreakdown(
+                durationMinutes = displaySleepMinutes,
+                disruptionCount = sessionSnoreCount + sessionCoughCount
+            )
+        }
+
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -1796,52 +1846,71 @@ fun SleepDetailScreen(
                     val barWidth = 14.dp.toPx()
                     val totalWidth = size.width
                     val spacing = (totalWidth - (barWidth * 12)) / 13f
+                    val totalStageMins = displaySleepMinutes.coerceAtLeast(1).toFloat()
+                    val deepFrac = stageBreakdown.deepMinutes / totalStageMins
+                    val lightFrac = stageBreakdown.lightMinutes / totalStageMins
+                    val remFrac = stageBreakdown.remMinutes / totalStageMins
+                    val awakeFrac = stageBreakdown.awakeMinutes / totalStageMins
 
                     repeat(12) { i ->
                         val x = spacing + i * (barWidth + spacing)
-                        val hDeep = size.height * (0.22f + (i % 3) * 0.04f) * chartProgress
-                        val hLight = size.height * (0.46f + (i % 2) * 0.05f) * chartProgress
-                        val hRem = size.height * (0.22f) * chartProgress
-                        val hAwake = size.height * 0.06f * chartProgress
+                        if (displaySleepMinutes <= 0) {
+                            drawRoundRect(
+                                color = SleepColorStandards.StageLight.copy(alpha = 0.16f),
+                                topLeft = Offset(x, size.height - 6.dp.toPx()),
+                                size = Size(barWidth, 6.dp.toPx()),
+                                cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                            )
+                        } else {
+                            val totalFill = (0.86f + ((i % 3) - 1) * 0.04f) * chartProgress
+                            val hDeep = size.height * deepFrac * totalFill
+                            val hLight = size.height * lightFrac * totalFill
+                            val hRem = size.height * remFrac * totalFill
+                            val hAwake = size.height * awakeFrac * totalFill
 
-                        // 1. Deep Sleep Stage (Bottom) - Non-REM Stage 3/4 (#3F51B5)
-                        drawRoundRect(
-                            color = SleepColorStandards.StageDeep,
-                            topLeft = Offset(x, size.height - hDeep),
-                            size = Size(barWidth, hDeep),
-                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
-                        )
-                        // 2. Light Sleep Stage (Middle) - Non-REM Stage 1/2 (#03A9F4)
-                        drawRoundRect(
-                            color = SleepColorStandards.StageLight,
-                            topLeft = Offset(x, size.height - hDeep - hLight),
-                            size = Size(barWidth, hLight),
-                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
-                        )
-                        // 3. REM Sleep Stage - Rapid Eye Movement (#7E57C2)
-                        drawRoundRect(
-                            color = SleepColorStandards.StageRem,
-                            topLeft = Offset(x, size.height - hDeep - hLight - hRem),
-                            size = Size(barWidth, hRem),
-                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
-                        )
-                        // 4. Awake / Disruptions (Top) - Micro-arousals (#FF7043)
-                        drawRoundRect(
-                            color = SleepColorStandards.StageAwake,
-                            topLeft = Offset(x, size.height - hDeep - hLight - hRem - hAwake),
-                            size = Size(barWidth, hAwake),
-                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
-                        )
+                            if (hDeep > 0f) {
+                                drawRoundRect(
+                                    color = SleepColorStandards.StageDeep,
+                                    topLeft = Offset(x, size.height - hDeep),
+                                    size = Size(barWidth, hDeep),
+                                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                                )
+                            }
+                            if (hLight > 0f) {
+                                drawRoundRect(
+                                    color = SleepColorStandards.StageLight,
+                                    topLeft = Offset(x, size.height - hDeep - hLight),
+                                    size = Size(barWidth, hLight),
+                                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                                )
+                            }
+                            if (hRem > 0f) {
+                                drawRoundRect(
+                                    color = SleepColorStandards.StageRem,
+                                    topLeft = Offset(x, size.height - hDeep - hLight - hRem),
+                                    size = Size(barWidth, hRem),
+                                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                                )
+                            }
+                            if (hAwake > 0f) {
+                                drawRoundRect(
+                                    color = SleepColorStandards.StageAwake,
+                                    topLeft = Offset(x, size.height - hDeep - hLight - hRem - hAwake),
+                                    size = Size(barWidth, hAwake),
+                                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                                )
+                            }
+                        }
                     }
                 }
 
                 Spacer(modifier = Modifier.height(20.dp))
 
                 // Stage Breakdown List with Standardized High-Contrast Colors
-                val deepStr = "${(displaySleepMinutes * 0.22f).toInt() / 60}h ${(displaySleepMinutes * 0.22f).toInt() % 60}m"
-                val lightStr = "${(displaySleepMinutes * 0.52f).toInt() / 60}h ${(displaySleepMinutes * 0.52f).toInt() % 60}m"
-                val remStr = "${(displaySleepMinutes * 0.21f).toInt() / 60}h ${(displaySleepMinutes * 0.21f).toInt() % 60}m"
-                val awakeStr = "${(displaySleepMinutes * 0.05f).toInt()}m"
+                val deepStr = formatStageDuration(stageBreakdown.deepMinutes)
+                val lightStr = formatStageDuration(stageBreakdown.lightMinutes)
+                val remStr = formatStageDuration(stageBreakdown.remMinutes)
+                val awakeStr = formatStageDuration(stageBreakdown.awakeMinutes, alwaysMinutesOnly = true)
 
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SleepStageRow(label = "Deep Sleep (Physical Repair)", duration = deepStr, color = SleepColorStandards.StageDeep, isDark = isDark)
@@ -1943,12 +2012,31 @@ fun SleepDetailScreen(
                     )
                 }
                 Spacer(modifier = Modifier.height(6.dp))
+                val effectiveScore = if (isRecordedSaved && displaySleepMinutes > 0) {
+                    if (loggedSleepScore > 0) loggedSleepScore else SleepColorStandards.deriveSleepScore(displaySleepMinutes)
+                } else 0
+                val insightText = remember(
+                    isRecordedSaved,
+                    displaySleepMinutes,
+                    targetSleepMinutes,
+                    effectiveScore,
+                    qualityPresentation.qualityLabel,
+                    sessionSnoreCount,
+                    sessionTalkCount,
+                    sessionCoughCount
+                ) {
+                    buildSleepAiInsight(
+                        durationMinutes = if (isRecordedSaved) displaySleepMinutes else 0,
+                        targetMinutes = targetSleepMinutes,
+                        sleepScore = effectiveScore,
+                        qualityLabel = qualityPresentation.qualityLabel,
+                        snoringCount = sessionSnoreCount,
+                        dreamTalkCount = sessionTalkCount,
+                        coughingCount = sessionCoughCount
+                    )
+                }
                 Text(
-                    text = if (isRecordedSaved && displaySleepMinutes > 0) {
-                        "Your recorded sleep duration of $formattedDisplayDurationStr matches your 8h daily recovery target well. Maintain this sleep schedule for optimal energy."
-                    } else {
-                        "No sleep recorded for today yet. Use the Live Sleep Tracker or Manual Log to record your sleep session."
-                    },
+                    text = insightText,
                     fontSize = 13.sp,
                     color = if (isDark) CarbonDarkTextPrimary else Color(0xFF374151)
                 )
@@ -1985,10 +2073,16 @@ fun SleepDetailScreen(
                         sleepSessionManager.resetSleepData(context, todayDate) {
                             isRecordedSaved = false
                             loggedDurationMinutes = 0
+                            loggedSleepScore = 0
+                            loggedDateString = todayDate
                             loggedBedtime = null
                             loggedWakeTime = null
                             repository.clearSleepRecord(todayDate)
-                            sleepHistory = sleepHistory.filterNot { it.date == todayDate }
+                            sleepHistory = mergeSleepHistory(
+                                localEntries = buildNormalizedLocalHistory(),
+                                remoteEntries = sleepHistory.filterNot { it.date == todayDate },
+                                fallbackDate = todayDate
+                            )
                             onSleepLogged()
                         }
                         Toast.makeText(context, "Sleep data reset to 0h", Toast.LENGTH_SHORT).show()
@@ -2072,6 +2166,147 @@ fun SleepDetailScreen(
             },
             containerColor = if (isDark) CarbonDarkSurface else Color.White
         )
+    }
+}
+
+internal data class SleepStageBreakdown(
+    val deepMinutes: Int,
+    val remMinutes: Int,
+    val lightMinutes: Int,
+    val awakeMinutes: Int
+)
+
+internal fun computeSleepStageBreakdown(
+    durationMinutes: Int,
+    disruptionCount: Int = 0
+): SleepStageBreakdown {
+    if (durationMinutes <= 0) {
+        return SleepStageBreakdown(deepMinutes = 0, remMinutes = 0, lightMinutes = 0, awakeMinutes = 0)
+    }
+
+    val extraAwake = (disruptionCount.coerceIn(0, 5) * 0.02f)
+    val awakeRatio = (0.05f + extraAwake).coerceAtMost(0.15f)
+    val deepRatio = (0.22f - extraAwake * 0.5f).coerceAtLeast(0.14f)
+    val remRatio = 0.21f
+
+    if (durationMinutes < 15) {
+        val awakeMins = if (disruptionCount > 0 && durationMinutes >= 2) 1 else 0
+        val deepMins = if (durationMinutes >= 5) (durationMinutes * deepRatio).toInt() else 0
+        val remMins = if (durationMinutes >= 5) (durationMinutes * remRatio).toInt() else 0
+        val lightMins = (durationMinutes - deepMins - remMins - awakeMins).coerceAtLeast(0)
+        return SleepStageBreakdown(deepMins, remMins, lightMins, awakeMins)
+    }
+
+    val deepMins = (durationMinutes * deepRatio).toInt()
+    val remMins = (durationMinutes * remRatio).toInt()
+    val awakeMins = (durationMinutes * awakeRatio).roundToInt().coerceAtLeast(if (disruptionCount > 0) 1 else 0)
+    val lightMins = (durationMinutes - deepMins - remMins - awakeMins).coerceAtLeast(0)
+    return SleepStageBreakdown(deepMins, remMins, lightMins, awakeMins)
+}
+
+private fun formatStageDuration(minutes: Int, alwaysMinutesOnly: Boolean = false): String {
+    if (alwaysMinutesOnly) return "${minutes.coerceAtLeast(0)}m"
+    val h = minutes / 60
+    val m = minutes % 60
+    return "${h}h ${m}m"
+}
+
+internal fun mergeSleepHistory(
+    localEntries: List<SleepLogEntryDto>,
+    remoteEntries: List<SleepLogEntryDto>,
+    fallbackDate: String,
+    limit: Int = 7
+): List<SleepLogEntryDto> {
+    val byDate = LinkedHashMap<String, SleepLogEntryDto>()
+
+    fun normalizeAndPut(entry: SleepLogEntryDto, overwriteExisting: Boolean) {
+        if (entry.durationMinutes <= 0) return
+        val normalizedDate = entry.date.ifBlank { fallbackDate }
+        if (!overwriteExisting && byDate.containsKey(normalizedDate)) return
+        val pres = SleepColorStandards.getPresentation(entry.durationMinutes)
+        val score = if (entry.sleepScore > 0) entry.sleepScore else SleepColorStandards.deriveSleepScore(entry.durationMinutes)
+        byDate[normalizedDate] = SleepLogEntryDto(
+            date = normalizedDate,
+            durationMinutes = entry.durationMinutes,
+            sleepScore = score,
+            quality = pres.qualityLabel
+        )
+    }
+
+    remoteEntries.forEach { normalizeAndPut(it, overwriteExisting = false) }
+    localEntries.forEach { normalizeAndPut(it, overwriteExisting = true) }
+
+    return byDate.values
+        .sortedByDescending { it.date }
+        .take(limit)
+}
+
+internal fun buildSleepAiInsight(
+    durationMinutes: Int,
+    targetMinutes: Int = 480,
+    sleepScore: Int = 0,
+    qualityLabel: String = "",
+    snoringCount: Int = 0,
+    dreamTalkCount: Int = 0,
+    coughingCount: Int = 0
+): String {
+    val safeTarget = targetMinutes.coerceAtLeast(60)
+    val targetHours = safeTarget / 60
+    if (durationMinutes <= 0) {
+        return "No sleep recorded for today yet. Use Sleep Now or Manual Log above to track toward your ${targetHours}h daily target."
+    }
+
+    val durH = durationMinutes / 60
+    val durM = durationMinutes % 60
+    val durStr = "${durH}h ${durM}m"
+    val pct = ((durationMinutes.toFloat() / safeTarget.toFloat()) * 100f).roundToInt().coerceAtLeast(0)
+    val score = if (sleepScore > 0) sleepScore else SleepColorStandards.deriveSleepScore(durationMinutes)
+    val pres = SleepColorStandards.getPresentation(durationMinutes)
+    val resolvedQuality = qualityLabel.ifBlank { pres.qualityLabel }
+    val deficitMins = (safeTarget - durationMinutes).coerceAtLeast(0)
+    val defH = deficitMins / 60
+    val defM = deficitMins % 60
+    val deficitStr = if (defH > 0) "${defH}h ${defM}m" else "${defM}m"
+
+    val baseSummary = when {
+        durationMinutes < 360 || resolvedQuality.equals("Poor", ignoreCase = true) -> {
+            "You logged $durStr ($pct% of your ${targetHours}h goal · Score $score, $resolvedQuality). " +
+                "That leaves a $deficitStr sleep deficit — prioritize a full 7–8h rest tonight to restore recovery."
+        }
+        durationMinutes < 420 || resolvedQuality.equals("Fair", ignoreCase = true) -> {
+            "You logged $durStr ($pct% of your ${targetHours}h goal · Score $score, $resolvedQuality). " +
+                "You fell $deficitStr short of target; getting to bed slightly earlier can boost deep sleep recovery."
+        }
+        durationMinutes <= 510 && resolvedQuality.equals("Optimal", ignoreCase = true) -> {
+            if (durationMinutes >= safeTarget) {
+                "Great recovery: $durStr logged ($pct% of your ${targetHours}h goal · Score $score, $resolvedQuality). " +
+                    "You met your sleep target cleanly—keep a consistent schedule."
+            } else {
+                "Solid rest: $durStr logged ($pct% of your ${targetHours}h goal · Score $score, $resolvedQuality). " +
+                    "Within $deficitStr of your ${targetHours}h target with balanced restorative stages."
+            }
+        }
+        else -> {
+            "Extended recovery: $durStr logged ($pct% of your ${targetHours}h goal · Score $score, $resolvedQuality). " +
+                "You exceeded your ${targetHours}h target window for strong physical and cognitive restoration."
+        }
+    }
+
+    val audioNotes = mutableListOf<String>()
+    if (coughingCount > 0) {
+        audioNotes.add("$coughingCount ${if (coughingCount == 1) "cough" else "coughs"}")
+    }
+    if (snoringCount > 0) {
+        audioNotes.add("$snoringCount ${if (snoringCount == 1) "snoring event" else "snoring events"}")
+    }
+    if (dreamTalkCount > 0) {
+        audioNotes.add("$dreamTalkCount dream-talk ${if (dreamTalkCount == 1) "event" else "events"}")
+    }
+
+    return if (audioNotes.isEmpty()) {
+        baseSummary
+    } else {
+        "$baseSummary Recorded audio noted ${audioNotes.joinToString(", ")}."
     }
 }
 
@@ -2307,7 +2542,7 @@ private fun SleepAudioEventsSection(
             }
 
             Text(
-                text = "Local ambient audio clips gated by dB spikes (Snoring, Dream Talk, Coughing):",
+                text = "Local ambient audio clips gated by dB spikes (Snoring, Dream Talk, Coughing, Unclassified):",
                 fontSize = 12.sp,
                 color = if (isDark) CarbonDarkTextSecondary else Color(0xFF6B7280),
                 modifier = Modifier.padding(top = 3.dp)
@@ -2398,12 +2633,14 @@ private fun SleepAudioEventsSection(
                         val badgeColor = when (evt.category) {
                             SleepAudioCategory.SNORING -> Color(0xFF818CF8)
                             SleepAudioCategory.COUGHING -> Color(0xFFF59E0B)
-                            else -> Color(0xFF34D399)
+                            SleepAudioCategory.DREAM_TALK -> Color(0xFF34D399)
+                            else -> Color(0xFF94A3B8)
                         }
                         val badgeIcon = when (evt.category) {
                             SleepAudioCategory.SNORING -> Icons.Rounded.Bedtime
                             SleepAudioCategory.COUGHING -> Icons.Rounded.GraphicEq
-                            else -> Icons.Rounded.RecordVoiceOver
+                            SleepAudioCategory.DREAM_TALK -> Icons.Rounded.RecordVoiceOver
+                            else -> Icons.Rounded.Hearing
                         }
 
                         Row(
@@ -2443,10 +2680,13 @@ private fun SleepAudioEventsSection(
                                         maxLines = 1,
                                         softWrap = false
                                     )
+                                    val scoreLine = if (evt.debugScores.isNotBlank()) " · ${evt.debugScores}" else ""
                                     Text(
-                                        text = "Peak ${evt.peakDb}dB · Avg ${evt.avgDb}dB · ${evt.durationSeconds}s",
-                                        fontSize = 11.5.sp,
-                                        color = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B)
+                                        text = "Peak ${evt.peakDb}dB · Avg ${evt.avgDb}dB · ${evt.durationSeconds}s$scoreLine",
+                                        fontSize = 11.sp,
+                                        color = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B),
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                                     )
                                 }
                             }

@@ -165,7 +165,7 @@ class FitnessRepository private constructor(context: Context) {
             .take(limit)
     }
 
-    fun saveSleepRecord(record: SleepRecord) {
+    fun saveSleepRecord(record: SleepRecord, commitSync: Boolean = false) {
         val (_, derivedScore) = evaluateSleepQuality(
             record.durationMinutes,
             if (record.sleepScore > 0) record.sleepScore else null
@@ -179,7 +179,12 @@ class FitnessRepository private constructor(context: Context) {
             put("qualityLabel", normalizedLabel)
             put("dateString", record.dateString)
         }
-        prefs.edit().putString("key_sleep_record_${record.dateString}", obj.toString()).apply()
+        val editor = prefs.edit().putString("key_sleep_record_${record.dateString}", obj.toString())
+        if (commitSync) {
+            editor.commit()
+        } else {
+            editor.apply()
+        }
     }
 
     fun clearSleepRecord(dateStr: String) {

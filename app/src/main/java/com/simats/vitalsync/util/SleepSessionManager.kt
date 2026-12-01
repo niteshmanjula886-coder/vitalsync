@@ -68,8 +68,6 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         const val ALARM_REQ_CODE_WAKE = 7001
         const val ALARM_REQ_CODE_BEDTIME = 7003
 
-        const val MIN_SLEEP_SAVE_SECONDS = 10 * 60L
-
         private const val KEY_BEDTIME_REMINDER_ENABLED = "key_bedtime_reminder_enabled"
         private const val KEY_BEDTIME_HOUR = "key_bedtime_hour"
         private const val KEY_BEDTIME_MINUTE = "key_bedtime_minute"
@@ -153,7 +151,49 @@ class SleepSessionManager private constructor(private val appContext: Context) {
     fun addSessionAudioEvent(event: SleepAudioEvent) {
         val updated = (_currentSessionAudioEvents.value + event).takeLast(40)
         _currentSessionAudioEvents.value = updated
-        saveAudioEventsToPrefs("key_active_audio_events", updated)
+        saveAudioEventsToPrefs("key_active_audio_events", updated, commitSync = true)
+
+        // Mirror immediately to saved events on disk so detected Cough/Snore/Talk survives sudden kills
+        _savedAudioEvents.value = updated
+        saveAudioEventsToPrefs("key_saved_audio_events", updated, commitSync = true)
+
+        // Update active session checkpoint timestamp immediately
+        checkpointActiveSession(appContext)
+    }
+
+    /**
+     * Periodically checkpoints the active session's last-recorded timestamp and sleep snapshot
+     * synchronously to disk so progress up to the latest point survives sudden process kills.
+     */
+    @Synchronized
+    fun checkpointActiveSession(context: Context) {
+        val current = _sessionState.value
+        if (!current.isActive || current.sleepStartMillis <= 0L) return
+
+        val now = System.currentTimeMillis()
+        val startMillis = current.sleepStartMillis
+        val elapsedSecs = ((now - startMillis) / 1000L).coerceAtLeast(0L)
+        val durationMinutes = ((now - startMillis) / 60_000L).toInt().coerceAtLeast(1)
+
+        val tz = TimeZone.getDefault()
+        val sdfTime = SimpleDateFormat("hh:mm a", Locale.US).apply { timeZone = tz }
+        val repository = FitnessRepository.getInstance(context)
+        val todayStr = repository.getTodayDateString()
+        val derivedScore = SleepColorStandards.deriveSleepScore(durationMinutes)
+        val presentation = SleepColorStandards.getPresentation(durationMinutes)
+
+        val checkpointRecord = SleepRecord(
+            bedtime = sdfTime.format(startMillis),
+            wakeTime = sdfTime.format(now),
+            durationMinutes = durationMinutes,
+            sleepScore = derivedScore,
+            qualityLabel = presentation.qualityLabel,
+            dateString = todayStr
+        )
+
+        prefs.edit().putLong("key_last_checkpoint_millis", now).commit()
+        repository.saveSleepRecord(checkpointRecord, commitSync = true)
+        _sessionState.update { it.copy(elapsedSeconds = elapsedSecs) }
     }
 
     private fun loadAudioEventsFromPrefs(key: String): List<SleepAudioEvent> {
@@ -173,7 +213,9 @@ class SleepSessionManager private constructor(private val appContext: Context) {
                         peakDb = obj.optInt("peak_db", 0),
                         avgDb = obj.optInt("avg_db", 0),
                         durationSeconds = obj.optInt("duration_seconds", 1),
-                        clipFilePath = obj.optString("clip_file_path", "")
+                        clipFilePath = obj.optString("clip_file_path", ""),
+                        confidence = obj.optDouble("confidence", 0.0).toFloat(),
+                        debugScores = obj.optString("debug_scores", "")
                     )
                 )
             }
@@ -183,7 +225,7 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         }
     }
 
-    private fun saveAudioEventsToPrefs(key: String, events: List<SleepAudioEvent>) {
+    private fun saveAudioEventsToPrefs(key: String, events: List<SleepAudioEvent>, commitSync: Boolean = false) {
         val array = JSONArray()
         events.forEach { evt ->
             val obj = JSONObject().apply {
@@ -196,10 +238,13 @@ class SleepSessionManager private constructor(private val appContext: Context) {
                 put("avg_db", evt.avgDb)
                 put("duration_seconds", evt.durationSeconds)
                 put("clip_file_path", evt.clipFilePath)
+                put("confidence", evt.confidence.toDouble())
+                put("debug_scores", evt.debugScores)
             }
             array.put(obj)
         }
-        prefs.edit().putString(key, array.toString()).apply()
+        val editor = prefs.edit().putString(key, array.toString())
+        if (commitSync) editor.commit() else editor.apply()
     }
 
     private fun loadStateFromPrefs(): SleepSessionState {
@@ -229,8 +274,8 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         )
     }
 
-    private fun saveStateToPrefs(state: SleepSessionState) {
-        prefs.edit().apply {
+    private fun saveStateToPrefs(state: SleepSessionState, commitSync: Boolean = false) {
+        val editor = prefs.edit().apply {
             putBoolean("key_is_active", state.isActive)
             putLong("key_start_millis", state.sleepStartMillis)
             putInt("key_wake_hour", state.targetWakeHour)
@@ -239,8 +284,8 @@ class SleepSessionManager private constructor(private val appContext: Context) {
             putString("key_ambient_sound", state.selectedAmbientSound)
             putBoolean("key_is_alarm_triggered", state.isAlarmTriggered)
             putBoolean("key_is_bedtime_ringing", state.isBedtimeRinging)
-            apply()
         }
+        if (commitSync) editor.commit() else editor.apply()
     }
 
     private fun startTicker() {
@@ -290,13 +335,13 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         prefs.edit().apply {
             putInt("key_user_id", resolvedId ?: 0)
             putString("key_user_email", resolvedEmail ?: "")
-            apply()
-        }
+            putLong("key_last_checkpoint_millis", now)
+        }.commit()
 
         _currentSessionAudioEvents.value = emptyList()
-        saveAudioEventsToPrefs("key_active_audio_events", emptyList())
+        saveAudioEventsToPrefs("key_active_audio_events", emptyList(), commitSync = true)
 
-        saveStateToPrefs(newState)
+        saveStateToPrefs(newState, commitSync = true)
         _sessionState.value = newState
         startTicker()
 
@@ -337,42 +382,6 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         }
 
         finalizeAndSaveSession(context, onComplete)
-    }
-
-    /**
-     * Discards an active short sleep session without saving or logging it:
-     * stops SleepTrackingService, removes ongoing notification, deletes temporary clips, and resets state.
-     */
-    fun discardSleepSession(context: Context, onComplete: (() -> Unit)? = null) {
-        val activeStartMillis = _sessionState.value.sleepStartMillis
-        cancelPendingAlarms(context)
-        SleepAmbientSoundPlayer.stop()
-        SleepAlarmSoundPlayer.stop()
-        SleepTrackingService.stop(context)
-        timerJob?.cancel()
-        updateLiveAudioTelemetry(0, false)
-
-        SleepAudioMonitor.deleteSessionClips(context, activeStartMillis)
-        _currentSessionAudioEvents.value = emptyList()
-        saveAudioEventsToPrefs("key_active_audio_events", emptyList())
-
-        val resetState = SleepSessionState(
-            isActive = false,
-            sleepStartMillis = 0L,
-            elapsedSeconds = 0L,
-            targetWakeHour = _sessionState.value.targetWakeHour,
-            targetWakeMinute = _sessionState.value.targetWakeMinute,
-            alarmEnabled = _sessionState.value.alarmEnabled,
-            selectedAmbientSound = _sessionState.value.selectedAmbientSound,
-            isAlarmTriggered = false,
-            isBedtimeRinging = _sessionState.value.isBedtimeRinging,
-            lastCompletedRecord = null
-        )
-        saveStateToPrefs(resetState)
-        _sessionState.value = resetState
-
-        Log.d(TAG, "Discarded short sleep session without saving.")
-        onComplete?.invoke()
     }
 
     /**
@@ -472,12 +481,12 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         val startTimeIso = sdfIso.format(startMillis)
         val endTimeIso = sdfIso.format(endMillis)
 
-        // Persist recorded audio events from this sleep session for post-wake review
+        // Persist recorded audio events from this sleep session synchronously for post-wake review
         val sessionEvents = _currentSessionAudioEvents.value
         _savedAudioEvents.value = sessionEvents
-        saveAudioEventsToPrefs("key_saved_audio_events", sessionEvents)
+        saveAudioEventsToPrefs("key_saved_audio_events", sessionEvents, commitSync = true)
         _currentSessionAudioEvents.value = emptyList()
-        saveAudioEventsToPrefs("key_active_audio_events", emptyList())
+        saveAudioEventsToPrefs("key_active_audio_events", emptyList(), commitSync = true)
 
         val repository = FitnessRepository.getInstance(context)
         val todayStr = repository.getTodayDateString()
@@ -494,8 +503,8 @@ class SleepSessionManager private constructor(private val appContext: Context) {
             dateString = todayStr
         )
 
-        // 1. Save locally to repository immediately (Local-First Guarantee)
-        repository.saveSleepRecord(completedRecord)
+        // 1. Save locally to repository synchronously (Local-First Guarantee)
+        repository.saveSleepRecord(completedRecord, commitSync = true)
 
         // 2. Queue for remote sync and attempt sync
         val localSession = com.simats.vitalsync.data.local.SessionManager(context)
@@ -518,7 +527,7 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         enqueuePendingSleepLog(logRequest)
         syncPendingSleepLogs(context)
 
-        // 3. Reset active session state while keeping preferences & lastCompletedRecord
+        // 3. Reset active session state synchronously while keeping preferences & lastCompletedRecord
         val resetState = SleepSessionState(
             isActive = false,
             sleepStartMillis = 0L,
@@ -530,7 +539,8 @@ class SleepSessionManager private constructor(private val appContext: Context) {
             isAlarmTriggered = false,
             lastCompletedRecord = completedRecord
         )
-        saveStateToPrefs(resetState)
+        prefs.edit().remove("key_last_checkpoint_millis").commit()
+        saveStateToPrefs(resetState, commitSync = true)
         _sessionState.value = resetState
         timerJob?.cancel()
 
@@ -546,8 +556,9 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         SleepAudioMonitor.deleteSessionClips(context, _sessionState.value.sleepStartMillis)
         _currentSessionAudioEvents.value = emptyList()
         _savedAudioEvents.value = emptyList()
-        saveAudioEventsToPrefs("key_active_audio_events", emptyList())
-        saveAudioEventsToPrefs("key_saved_audio_events", emptyList())
+        saveAudioEventsToPrefs("key_active_audio_events", emptyList(), commitSync = true)
+        saveAudioEventsToPrefs("key_saved_audio_events", emptyList(), commitSync = true)
+        prefs.edit().remove("key_last_checkpoint_millis").commit()
         updateLiveAudioTelemetry(0, false)
 
         cancelPendingAlarms(context)
@@ -656,7 +667,12 @@ class SleepSessionManager private constructor(private val appContext: Context) {
             }
             array.put(obj)
         }
-        prefs.edit().putString("key_pending_sleep_sync_list", array.toString()).apply()
+        prefs.edit().putString("key_pending_sleep_sync_list", array.toString()).commit()
+    }
+
+    @Synchronized
+    fun hasPendingSleepLogForDate(dateStr: String): Boolean {
+        return getPendingSleepSyncQueue().any { it.dateString == dateStr }
     }
 
     @Synchronized
@@ -677,24 +693,28 @@ class SleepSessionManager private constructor(private val appContext: Context) {
 
     fun syncPendingSleepLogs(context: Context) {
         scope.launch {
-            val queue = getPendingSleepSyncQueue()
-            if (queue.isEmpty()) return@launch
+            syncPendingSleepLogsSuspend(context)
+        }
+    }
 
-            val remaining = mutableListOf<LogSleepRequest>()
-            for (req in queue) {
-                try {
-                    val resp = withContext(Dispatchers.IO) {
-                        RetrofitClient.vitalsApiService.logSleep(req)
-                    }
-                    if (!resp.isSuccessful || resp.body()?.success != true) {
-                        remaining.add(req)
-                    }
-                } catch (_: Exception) {
+    suspend fun syncPendingSleepLogsSuspend(context: Context) {
+        val queue = getPendingSleepSyncQueue()
+        if (queue.isEmpty()) return
+
+        val remaining = mutableListOf<LogSleepRequest>()
+        for (req in queue) {
+            try {
+                val resp = withContext(Dispatchers.IO) {
+                    RetrofitClient.vitalsApiService.logSleep(req)
+                }
+                if (!resp.isSuccessful || resp.body()?.success != true) {
                     remaining.add(req)
                 }
+            } catch (_: Exception) {
+                remaining.add(req)
             }
-            savePendingSleepSyncQueue(remaining)
         }
+        savePendingSleepSyncQueue(remaining)
     }
 
     fun canScheduleExactAlarms(context: Context): Boolean {

@@ -41,8 +41,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -239,176 +237,120 @@ fun PersonalInformationScreen(
             // Header Bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onBackClick,
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        BackArrowIcon(
-                            modifier = Modifier.size(20.dp),
-                            color = MaterialTheme.colorScheme.onBackground
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.width(8.dp))
-
-                    Text(
-                        text = "Personal Information",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
+                IconButton(
+                    onClick = onBackClick,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    BackArrowIcon(
+                        modifier = Modifier.size(20.dp),
                         color = MaterialTheme.colorScheme.onBackground
                     )
                 }
 
-                IconButton(onClick = { }, modifier = Modifier.size(36.dp)) {
-                    PencilEditIcon(modifier = Modifier.size(20.dp), color = MaterialTheme.colorScheme.onBackground)
-                }
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Text(
+                    text = "Personal Information",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
             }
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            // Profile Photo & Gallery Chooser Card
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            // Profile Photo Circle & Action Buttons
+            Box(
+                modifier = Modifier
+                    .size(92.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f))
+                    .clickable { galleryLauncher.launch("image/*") },
+                contentAlignment = Alignment.Center
             ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                if (profileImageBitmap != null) {
+                    Image(
+                        bitmap = profileImageBitmap!!,
+                        contentDescription = "User Profile Photo",
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                } else {
+                    Text(
+                        text = initials,
+                        fontSize = 32.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Choose & Remove Photo Action Buttons Row
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f))
+                        .clickable { galleryLauncher.launch("image/*") }
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
                 ) {
-                    // Profile Photo Circle
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhotoCamera,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Choose Photo",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                if (profileImageBitmap != null) {
                     Box(
                         modifier = Modifier
-                            .size(92.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f))
-                            .clickable { galleryLauncher.launch("image/*") },
-                        contentAlignment = Alignment.Center
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFFEF4444).copy(alpha = 0.15f))
+                            .clickable {
+                                profileImageBitmap = null
+                                selectedImageUri = null
+                                activeCroppedAvatarFile = null
+                                photoCleared = true
+                            }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
                     ) {
-                        if (profileImageBitmap != null) {
-                            Image(
-                                bitmap = profileImageBitmap!!,
-                                contentDescription = "User Profile Photo",
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Crop
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = Color(0xFFEF4444),
+                                modifier = Modifier.size(14.dp)
                             )
-                        } else {
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = initials,
-                                fontSize = 32.sp,
+                                text = "Remove Photo",
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
+                                color = Color(0xFFEF4444)
                             )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    // Choose & Remove Photo Action Buttons Row
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f))
-                                .clickable { galleryLauncher.launch("image/*") }
-                                .padding(horizontal = 14.dp, vertical = 8.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PhotoCamera,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "Choose Photo",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-
-                        if (profileImageBitmap != null) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(Color(0xFFEF4444).copy(alpha = 0.15f))
-                                    .clickable {
-                                        profileImageBitmap = null
-                                        selectedImageUri = null
-                                        activeCroppedAvatarFile = null
-                                        photoCleared = true
-                                    }
-                                    .padding(horizontal = 14.dp, vertical = 8.dp)
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.DeleteOutline,
-                                        contentDescription = null,
-                                        tint = Color(0xFFEF4444),
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "Remove Photo",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFFEF4444)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    Text(text = "Or pick preset avatar:", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    // Choosable Avatar Preset Badges
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        listOf("AM", "JS", "JD", "SK", "AR").forEach { presetInitials ->
-                            val isSelected = initials == presetInitials && profileImageBitmap == null
-                            Box(
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
-                                    .clickable {
-                                        initials = presetInitials
-                                        profileImageBitmap = null
-                                        selectedImageUri = null
-                                        activeCroppedAvatarFile = null
-                                        photoCleared = true
-                                    }
-                                    .padding(4.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = presetInitials,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(24.dp))
 
             // Editable Input Fields Form
             Column(modifier = Modifier.fillMaxWidth()) {
@@ -492,8 +434,7 @@ fun PersonalInformationScreen(
                         focusedBorderColor = MaterialTheme.colorScheme.primary,
                         unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
                         cursorColor = MaterialTheme.colorScheme.primary
-                    ),
-                    trailingIcon = { CalendarIcon(modifier = Modifier.size(16.dp)) }
+                    )
                 )
 
                 Spacer(modifier = Modifier.height(16.dp))
@@ -731,25 +672,6 @@ private fun PencilEditIcon(
         }
 
         drawPath(path = path, color = color, style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-    }
-}
-
-@Composable
-private fun CalendarIcon(modifier: Modifier = Modifier) {
-    val iconColor = MaterialTheme.colorScheme.onSurfaceVariant
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-
-        val calPath = Path().apply {
-            moveTo(0f, h * 0.25f)
-            lineTo(w, h * 0.25f)
-            lineTo(w, h * 0.85f)
-            lineTo(0f, h * 0.85f)
-            close()
-        }
-
-        drawPath(path = calPath, color = iconColor, style = Stroke(width = 1.6.dp.toPx()))
     }
 }
 

@@ -1,5 +1,6 @@
 package com.simats.vitalsync.ui.home
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -194,6 +195,14 @@ fun HomeScreen(
 ) {
     var selectedBottomTab by remember(initialTab) { mutableIntStateOf(initialTab) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    // WhatsApp/Instagram-style back navigation for top-level bottom tabs:
+    // Swiping back on Analytics/AI (2), Profile (3), or Gym (4) returns to Home (0).
+    // When already on Home (0), BackHandler is disabled so system back exits/minimizes normally.
+    BackHandler(enabled = selectedBottomTab != 0) {
+        selectedBottomTab = 0
+        onTabChanged(0)
+    }
 
     LaunchedEffect(initialTab) {
         selectedBottomTab = initialTab

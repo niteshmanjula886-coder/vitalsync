@@ -165,14 +165,16 @@ class SleepActivity : ComponentActivity() {
                 val isAudioMonitoring by sleepSessionManager.isAudioMonitoring.collectAsState()
                 val activeAudioEvents by sleepSessionManager.currentSessionAudioEvents.collectAsState()
 
+                var isNavigatingOnWake by remember { mutableStateOf(false) }
+
                 LaunchedEffect(wakeSignal) {
                     if (wakeSignal > 0L && sessionState.isActive) {
                         restoreNormalBrightness()
                     }
                 }
 
-                LaunchedEffect(sessionState.isActive) {
-                    if (!sessionState.isActive) {
+                LaunchedEffect(sessionState.isActive, isNavigatingOnWake) {
+                    if (!sessionState.isActive && !isNavigatingOnWake) {
                         finish()
                     }
                 }
@@ -197,6 +199,7 @@ class SleepActivity : ComponentActivity() {
                         sleepSessionManager.silenceWakeChime()
                     },
                     onCompleteWakeUp = {
+                        isNavigatingOnWake = true
                         sleepSessionManager.completeSleepSession(applicationContext) {
                             val summaryIntent = Intent(this@SleepActivity, MainActivity::class.java).apply {
                                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -206,18 +209,6 @@ class SleepActivity : ComponentActivity() {
                                 putExtra("navigate_to", "sleep_summary")
                             }
                             startActivity(summaryIntent)
-                            finish()
-                        }
-                    },
-                    onDiscardSleepSession = {
-                        sleepSessionManager.discardSleepSession(applicationContext) {
-                            val returnIntent = Intent(this@SleepActivity, MainActivity::class.java).apply {
-                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                                    Intent.FLAG_ACTIVITY_SINGLE_TOP
-                                putExtra("navigate_to", "sleep")
-                            }
-                            startActivity(returnIntent)
                             finish()
                         }
                     }
@@ -306,8 +297,7 @@ private fun SleepBedsideScreen(
     onUpdateAlarmTime: (hour: Int, minute: Int, enabled: Boolean) -> Unit,
     onSelectAmbientSound: (String) -> Unit,
     onSilenceWakeChime: () -> Unit,
-    onCompleteWakeUp: () -> Unit,
-    onDiscardSleepSession: () -> Unit
+    onCompleteWakeUp: () -> Unit
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -325,7 +315,7 @@ private fun SleepBedsideScreen(
     var showBackHint by remember { mutableStateOf(false) }
     var showAlarmDialog by remember { mutableStateOf(false) }
     var showSoundDialog by remember { mutableStateOf(false) }
-    var showTooShortSheet by remember { mutableStateOf(false) }
+    var showEarlyWakeConfirmSheet by remember { mutableStateOf(false) }
     var holdResetTrigger by remember { mutableIntStateOf(0) }
 
     // Prevent accidental back dismissal while sleep tracking is active
@@ -700,9 +690,17 @@ private fun SleepBedsideScreen(
                     resetTrigger = holdResetTrigger,
                     onCompleted = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        val isTooShort = sessionState.elapsedSeconds < SleepSessionManager.MIN_SLEEP_SAVE_SECONDS
-                        if (isTooShort) {
-                            showTooShortSheet = true
+                        val scheduledWakeMillis = if (sessionState.alarmEnabled) {
+                            val baseMillis = if (sessionState.sleepStartMillis > 0L) sessionState.sleepStartMillis else System.currentTimeMillis()
+                            SleepSessionManager.getInstance(context).computeNextWakeTimeMillis(
+                                sessionState.targetWakeHour,
+                                sessionState.targetWakeMinute,
+                                baseMillis
+                            )
+                        } else 0L
+
+                        if (sessionState.alarmEnabled && System.currentTimeMillis() < scheduledWakeMillis) {
+                            showEarlyWakeConfirmSheet = true
                         } else {
                             onCompleteWakeUp()
                         }
@@ -891,32 +889,18 @@ private fun SleepBedsideScreen(
         )
     }
 
-    // "Too Short to Save" Bottom-Sheet Caution Modal
-    if (showTooShortSheet) {
+    // Fixed-Time Early Wake-Up Confirmation Modal Bottom Sheet
+    if (showEarlyWakeConfirmSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        val scheduledWakeMillis = remember(
-            sessionState.sleepStartMillis,
+        val wakeTimeFmt = SleepSessionManager.formatLocalAlarmTime(
+            context,
             sessionState.targetWakeHour,
             sessionState.targetWakeMinute
-        ) {
-            val baseMillis = if (sessionState.sleepStartMillis > 0L) sessionState.sleepStartMillis else System.currentTimeMillis()
-            SleepSessionManager.getInstance(context).computeNextWakeTimeMillis(
-                sessionState.targetWakeHour,
-                sessionState.targetWakeMinute,
-                baseMillis
-            )
-        }
-        val beforeScheduledWake = sessionState.alarmEnabled && System.currentTimeMillis() < scheduledWakeMillis
-        val cautionMessage = if (beforeScheduledWake) {
-            val wakeTimeFmt = SleepSessionManager.formatLocalAlarmTime(context, sessionState.targetWakeHour, sessionState.targetWakeMinute)
-            "This session is under 10 minutes and before your $wakeTimeFmt wake time. Ending now won't save sleep data."
-        } else {
-            "This session is under 10 minutes. Ending now won't save sleep data."
-        }
+        )
 
         ModalBottomSheet(
             onDismissRequest = {
-                showTooShortSheet = false
+                showEarlyWakeConfirmSheet = false
                 holdResetTrigger++
             },
             sheetState = sheetState,
@@ -935,13 +919,13 @@ private fun SleepBedsideScreen(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .background(Color(0xFFF59E0B).copy(alpha = 0.16f)),
+                        .background(Color(0xFF818CF8).copy(alpha = 0.16f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.WarningAmber,
+                        imageVector = Icons.Rounded.Alarm,
                         contentDescription = null,
-                        tint = Color(0xFFF59E0B),
+                        tint = Color(0xFF818CF8),
                         modifier = Modifier.size(26.dp)
                     )
                 }
@@ -949,28 +933,30 @@ private fun SleepBedsideScreen(
                 Spacer(modifier = Modifier.height(14.dp))
 
                 Text(
-                    text = "Too Short to Save",
-                    fontSize = 19.sp,
+                    text = "Are you sure you want to wake up before the fixed time?",
+                    fontSize = 18.sp,
                     fontWeight = FontWeight.Bold,
-                    color = Color(0xFFF8FAFC)
+                    color = Color(0xFFF8FAFC),
+                    textAlign = TextAlign.Center,
+                    lineHeight = 24.sp
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
 
                 Text(
-                    text = cautionMessage,
-                    fontSize = 14.sp,
+                    text = "Your fixed alarm is set for $wakeTimeFmt. Waking up now will save your sleep session and recorded audio events up to now.",
+                    fontSize = 13.5.sp,
                     color = Color(0xFF94A3B8),
                     textAlign = TextAlign.Center,
-                    lineHeight = 20.sp
+                    lineHeight = 19.sp
                 )
 
                 Spacer(modifier = Modifier.height(22.dp))
 
-                // Primary Action: Keep tracking
+                // Primary Action: Keep sleeping
                 Button(
                     onClick = {
-                        showTooShortSheet = false
+                        showEarlyWakeConfirmSheet = false
                         holdResetTrigger++
                     },
                     modifier = Modifier
@@ -983,7 +969,7 @@ private fun SleepBedsideScreen(
                     )
                 ) {
                     Text(
-                        text = "Keep tracking",
+                        text = "Keep sleeping",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -991,23 +977,23 @@ private fun SleepBedsideScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Secondary Action: End now (discards short session without saving)
+                // Secondary Action: Wake up now (completes and saves session immediately)
                 OutlinedButton(
                     onClick = {
-                        showTooShortSheet = false
-                        onDiscardSleepSession()
+                        showEarlyWakeConfirmSheet = false
+                        onCompleteWakeUp()
                     },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp),
                     shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.55f)),
+                    border = BorderStroke(1.dp, Color(0xFF818CF8).copy(alpha = 0.55f)),
                     colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = Color(0xFFF87171)
+                        contentColor = Color(0xFFC7D2FE)
                     )
                 ) {
                     Text(
-                        text = "End now",
+                        text = "Wake up now",
                         fontSize = 14.5.sp,
                         fontWeight = FontWeight.SemiBold
                     )

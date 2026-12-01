@@ -18,7 +18,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -27,15 +26,20 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 object SleepAudioCategory {
     const val SNORING = "Snoring"
     const val DREAM_TALK = "Dream Talk"
     const val COUGHING = "Coughing"
+    const val UNCLASSIFIED = "Unclassified / Room Noise"
 }
 
 data class SleepAudioEvent(
@@ -47,26 +51,61 @@ data class SleepAudioEvent(
     val peakDb: Int,
     val avgDb: Int,
     val durationSeconds: Int,
-    val clipFilePath: String
+    val clipFilePath: String,
+    val confidence: Float = 0f,
+    val debugScores: String = ""
+)
+
+internal data class ClassificationOutcome(
+    val finalLabel: String,
+    val confidence: Float,
+    val runnerUpScore: Float,
+    val margin: Float,
+    val coughScore: Float,
+    val snoreScore: Float,
+    val talkScore: Float,
+    val durationMs: Long,
+    val peakDb: Float,
+    val avgDb: Float,
+    val ambientBaselineDb: Float,
+    val peakDeltaDb: Float,
+    val attackMs: Long,
+    val crestFactor: Float,
+    val zeroCrossingRate: Float,
+    val lowBandEnergyRatio: Float,   // ~80-450 Hz
+    val midBandEnergyRatio: Float,   // ~500-2500 Hz
+    val highBandEnergyRatio: Float,  // > 2500 Hz
+    val vocalBandEnergyRatio: Float, // ~300-2500 Hz
+    val syllablePeaks: Int
 )
 
 /**
  * Battery-conscious offline microphone analyzer for Sleep Tracker.
- * Computes live ambient dB levels and uses RMS/dB gating with a short RAM ring pre-buffer
- * so WAV clips are only written to disk when acoustic sleep events (Snoring, Dream Talk, Coughing)
- * exceed the adaptive room noise floor.
+ * Reads live 16 kHz mono 16-bit PCM in 20ms frames with per-frame DC removal, tracks an
+ * adaptive rolling ambient room floor (supporting ~30 dB quiet rooms up to ~62 dB fan rooms),
+ * trims active sound burst boundaries, computes 512-point FFT band energy ratios and ZCR,
+ * enforces acoustic mutual-exclusion + winner margin rules, and logs detailed per-event telemetry.
  */
 class SleepAudioMonitor(private val appContext: Context) {
 
     companion object {
         private const val TAG = "SleepAudioMonitor"
-        private const val SAMPLE_RATE = 16000
-        private const val FRAME_SAMPLES = 1600 // 100ms chunks
-        private const val PRE_BUFFER_FRAMES = 8 // 0.8s pre-roll in RAM
-        private const val MAX_EVENT_MS = 6000L
-        private const val MIN_EVENT_MS = 550L
-        private const val QUIET_HOLD_MS = 1100L
+        internal const val SAMPLE_RATE = 16000
+        internal const val FRAME_SAMPLES = 320 // 20ms frames for <90ms attack precision
+        internal const val FRAME_MS = 20L
+        private const val PRE_BUFFER_FRAMES = 12 // 240ms RAM pre-roll to capture true onset
+        private const val MAX_CAPTURE_MS = 3500L // Covers 500-3500ms Dream Talk and long snores
+        private const val QUIET_END_HOLD_MS = 320L // Close active burst quickly after dropping near baseline
+        private const val MIN_ACTIVE_MS = 120L
+        private const val EVENT_COOLDOWN_MS = 1600L
         private const val MAX_EVENTS_PER_SESSION = 40
+        private const val MAX_UNCLASSIFIED_PER_SESSION = 10
+        internal const val MIN_CLASSIFICATION_CONFIDENCE = 0.42f
+        internal const val MIN_WINNER_MARGIN = 0.12f
+        internal const val TRIGGER_DELTA_DB = 8.0f
+        internal const val ACTIVE_FLOOR_DELTA_DB = 4.0f
+        private const val WARMUP_FRAMES = 15 // ~300ms initial room baseline calibration
+        private const val FFT_SIZE = 512
 
         fun hasRecordPermission(context: Context): Boolean {
             return ContextCompat.checkSelfPermission(
@@ -86,6 +125,559 @@ class SleepAudioMonitor(private val appContext: Context) {
                 Log.w(TAG, "Failed cleaning clips for session $sessionStartMillis: ${e.message}")
             }
         }
+
+        /**
+         * Converts a live PCM frame (with DC bias stripped) to scaled acoustic dB SPL [26..99].
+         */
+        internal fun computeFrameDb(samples: ShortArray, count: Int = samples.size): Float {
+            if (count <= 0) return 28f
+            var mean = 0.0
+            for (i in 0 until count) {
+                mean += samples[i].toDouble()
+            }
+            mean /= count
+
+            var sumSq = 0.0
+            for (i in 0 until count) {
+                val centered = samples[i].toDouble() - mean
+                sumSq += centered * centered
+            }
+            val rms = sqrt(sumSq / count)
+            return if (rms < 1.0) {
+                28f
+            } else {
+                (20.0 * log10(rms / 32768.0) + 96.0).toFloat().coerceIn(26f, 99f)
+            }
+        }
+
+        /**
+         * Evaluates a completed captured event over its active sound boundaries (trimming silent
+         * pre-roll and trailing ambient tail) and enforces acoustic separation + margin gating.
+         */
+        internal fun evaluateFullEvent(
+            frames: List<Pair<ShortArray, Float>>,
+            baselineDb: Float,
+            isRecurringBreathCadence: Boolean
+        ): ClassificationOutcome {
+            if (frames.isEmpty()) {
+                return ClassificationOutcome(
+                    finalLabel = SleepAudioCategory.UNCLASSIFIED,
+                    confidence = 0f,
+                    runnerUpScore = 0f,
+                    margin = 0f,
+                    coughScore = 0f,
+                    snoreScore = 0f,
+                    talkScore = 0f,
+                    durationMs = 0L,
+                    peakDb = baselineDb,
+                    avgDb = baselineDb,
+                    ambientBaselineDb = baselineDb,
+                    peakDeltaDb = 0f,
+                    attackMs = 0L,
+                    crestFactor = 0f,
+                    zeroCrossingRate = 0f,
+                    lowBandEnergyRatio = 0f,
+                    midBandEnergyRatio = 0f,
+                    highBandEnergyRatio = 0f,
+                    vocalBandEnergyRatio = 0f,
+                    syllablePeaks = 0
+                )
+            }
+
+            var rawPeakDb = frames[0].second
+            for (i in frames.indices) {
+                if (frames[i].second > rawPeakDb) rawPeakDb = frames[i].second
+            }
+            val effectivePeakDeltaDb = (rawPeakDb - baselineDb).coerceAtLeast(0f)
+            val activeThresholdDb = maxOf(baselineDb + ACTIVE_FLOOR_DELTA_DB, rawPeakDb - 18f)
+            val onsetThresholdDb = baselineDb + 3.0f
+
+            val firstActiveIdx = frames.indexOfFirst { it.second >= activeThresholdDb }
+            val lastActiveIdx = frames.indexOfLast { it.second >= activeThresholdDb }
+            if (firstActiveIdx == -1 || lastActiveIdx < firstActiveIdx) {
+                return ClassificationOutcome(
+                    finalLabel = SleepAudioCategory.UNCLASSIFIED,
+                    confidence = 0f,
+                    runnerUpScore = 0f,
+                    margin = 0f,
+                    coughScore = 0f,
+                    snoreScore = 0f,
+                    talkScore = 0f,
+                    durationMs = 0L,
+                    peakDb = rawPeakDb,
+                    avgDb = baselineDb,
+                    ambientBaselineDb = baselineDb,
+                    peakDeltaDb = effectivePeakDeltaDb,
+                    attackMs = 0L,
+                    crestFactor = 0f,
+                    zeroCrossingRate = 0f,
+                    lowBandEnergyRatio = 0f,
+                    midBandEnergyRatio = 0f,
+                    highBandEnergyRatio = 0f,
+                    vocalBandEnergyRatio = 0f,
+                    syllablePeaks = 0
+                )
+            }
+
+            // Walk back to the onset rise above baseline + 3 dB to measure true attack speed
+            var trueOnsetIdx = firstActiveIdx
+            while (trueOnsetIdx > 0 && frames[trueOnsetIdx - 1].second >= onsetThresholdDb) {
+                trueOnsetIdx--
+            }
+
+            val durationMs = ((lastActiveIdx - firstActiveIdx + 1) * FRAME_MS).coerceAtLeast(FRAME_MS)
+            val activeFrames = frames.subList(trueOnsetIdx, lastActiveIdx + 1)
+
+            var peakIdx = 0
+            var peakDb = activeFrames[0].second
+            var activeDbSum = 0.0
+            for (i in activeFrames.indices) {
+                val fDb = activeFrames[i].second
+                activeDbSum += fDb
+                if (fDb > peakDb) {
+                    peakDb = fDb
+                    peakIdx = i
+                }
+            }
+            val avgDb = (activeDbSum / activeFrames.size).toFloat()
+            val peakDeltaDb = (peakDb - baselineDb).coerceAtLeast(0f)
+            val attackMs = ((peakIdx + 1) * FRAME_MS).coerceAtLeast(FRAME_MS)
+
+            // Post-peak decay (~240ms after peak)
+            val postPeakFrameCount = activeFrames.size - 1 - peakIdx
+            val decayCheckIdx = min(activeFrames.size - 1, peakIdx + 12)
+            val dbDropAfterPeak = if (postPeakFrameCount >= 2) {
+                (peakDb - activeFrames[decayCheckIdx].second).coerceAtLeast(0f)
+            } else {
+                peakDeltaDb
+            }
+
+            // Flatten active PCM samples and strip DC offset
+            val totalSamples = activeFrames.sumOf { it.first.size }.coerceAtLeast(1)
+            val activeSamples = DoubleArray(totalSamples)
+            var writeIdx = 0
+            var dcSum = 0.0
+            for ((fSamples, _) in activeFrames) {
+                for (s in fSamples) {
+                    val d = s.toDouble()
+                    activeSamples[writeIdx++] = d
+                    dcSum += d
+                }
+            }
+            val dcMean = dcSum / totalSamples
+            var sumSq = 0.0
+            var peakAbs = 0.0
+            var zeroCrossings = 0
+            var prevPositive = (activeSamples[0] - dcMean) >= 0.0
+
+            for (i in 0 until totalSamples) {
+                val centered = activeSamples[i] - dcMean
+                activeSamples[i] = centered
+                val a = abs(centered)
+                if (a > peakAbs) peakAbs = a
+                sumSq += centered * centered
+                val isPos = centered >= 0.0
+                if (isPos != prevPositive) {
+                    zeroCrossings++
+                    prevPositive = isPos
+                }
+            }
+
+            val rms = sqrt(sumSq / totalSamples).coerceAtLeast(1.0)
+            val crestFactor = (peakAbs / rms).toFloat()
+            val zeroCrossingRate = (zeroCrossings.toFloat() / totalSamples.toFloat())
+
+            // Exact 512-point Hann-windowed FFT spectral ratios (31.25 Hz/bin at 16 kHz)
+            // bins 3..14   -> ~94–438 Hz (~80–450 Hz low snore/rumble band; excludes <80 Hz AC/fan hum)
+            // bins 15..80  -> ~469–2500 Hz (~500–2500 Hz speech formant mid band)
+            // bins 81..255 -> > 2500 Hz (air turbulence / cough burst / rustling high band)
+            // bins 10..80  -> ~312–2500 Hz (full vocal energy band for Dream Talk)
+            val spectral = computeSpectralBandRatios(activeSamples)
+            val lowBandRatio = spectral.lowBandRatio
+            val midBandRatio = spectral.midBandRatio
+            val highBandRatio = spectral.highBandRatio
+            val vocalBandRatio = spectral.vocalBandRatio
+
+            // Smoothed 20ms dB envelope (3-tap [0.25, 0.5, 0.25]) for dip-validated syllable detection
+            val nEnv = activeFrames.size
+            val envDb = FloatArray(nEnv) { i ->
+                when {
+                    i == 0 || i == nEnv - 1 -> activeFrames[i].second
+                    else -> 0.25f * activeFrames[i - 1].second + 0.50f * activeFrames[i].second + 0.25f * activeFrames[i + 1].second
+                }
+            }
+
+            val syllablePeaks = countDipSeparatedPeaks(
+                envDb = envDb,
+                minPeakFloorDb = maxOf(baselineDb + 4.5f, peakDb - 14f),
+                minDipDb = 1.5f,
+                minPeakGapFrames = 5
+            )
+
+            // Envelope periodicity across active frames for repeating snore breath cadence
+            var envelopePeriodicity = 0f
+            if (nEnv >= 18) {
+                val meanDb = envDb.average().toFloat()
+                var varSum = 0f
+                for (v in envDb) {
+                    val dv = v - meanDb
+                    varSum += dv * dv
+                }
+                if (varSum > 1f) {
+                    val maxLag = min(35, nEnv / 2)
+                    for (lag in 3..maxLag) {
+                        var cov = 0f
+                        val len = nEnv - lag
+                        for (i in 0 until len) {
+                            cov += (envDb[i] - meanDb) * (envDb[i + lag] - meanDb)
+                        }
+                        val corr = (cov / varSum).coerceIn(0f, 1f)
+                        if (corr > envelopePeriodicity) envelopePeriodicity = corr
+                    }
+                }
+            }
+
+            // =========================================================================
+            // CONTINUOUS SCORING + MUTUAL EXCLUSION PENALTIES
+            // =========================================================================
+
+            // 1) COUGHING: Short explosive transient (~150-700ms), fast onset (<90ms), strong broadband/high burst
+            val coughDurScore = when {
+                durationMs in 140L..650L -> 1.0f
+                durationMs in 120L..139L || durationMs in 651L..720L -> 0.80f
+                durationMs < 120L -> normRange(durationMs.toFloat(), 40f, 120f) * 0.45f
+                else -> normRange(1250f - durationMs.toFloat(), 0f, 530f) * 0.20f
+            }
+            val coughAttackScore = when {
+                attackMs <= 60L -> 1.0f
+                attackMs < 90L -> 0.88f
+                else -> normRange(240f - attackMs.toFloat(), 0f, 150f) * 0.55f
+            }
+            val coughDeltaScore = normRange(peakDeltaDb, 6.0f, 17.0f)
+            val coughBroadbandAndImpulse = 0.50f * normRange(midBandRatio + highBandRatio, 0.35f, 0.85f) +
+                0.30f * normRange(dbDropAfterPeak, 3.0f, 14.0f) +
+                0.20f * normRange(crestFactor, 2.0f, 5.2f)
+            val coughDurGate = when {
+                durationMs <= 700L -> 1.0f
+                durationMs <= 1000L -> 0.38f
+                else -> 0.12f
+            }
+            var coughScore = (0.34f * coughDurScore +
+                0.28f * coughAttackScore +
+                0.20f * coughDeltaScore +
+                0.18f * coughBroadbandAndImpulse) * coughDurGate
+
+            // 2) SNORING: Longer/repeating low-frequency energy (~80-450 Hz) with lower ZCR & smooth envelope
+            val snoreDurScore = when {
+                durationMs >= 720L -> 1.0f
+                durationMs >= 650L -> 0.85f
+                isRecurringBreathCadence && durationMs >= 420L -> 0.80f
+                else -> normRange(durationMs.toFloat(), 180f, 650f) * 0.35f
+            }
+            val snoreLowDomScore = 0.55f * normRange(lowBandRatio, 0.24f, 0.68f) +
+                0.45f * normRange(lowBandRatio - midBandRatio, -0.15f, 0.38f)
+            val snoreSmoothScore = 0.60f * normRange(3.0f - syllablePeaks.toFloat(), 0f, 2.0f) +
+                0.40f * normRange(0.15f - zeroCrossingRate, 0f, 0.11f)
+            val snoreLowDomGate = normRange(lowBandRatio, 0.16f, 0.44f)
+            val snoreCadenceScore = max(envelopePeriodicity, if (isRecurringBreathCadence) 0.85f else 0.25f)
+            var snoreScore = (0.38f * snoreLowDomScore +
+                0.28f * snoreDurScore +
+                0.20f * snoreSmoothScore +
+                0.14f * snoreCadenceScore) * (0.20f + 0.80f * snoreLowDomGate)
+
+            // 3) DREAM TALK: Mid-frequency vocal energy (~300-2500 Hz) + multiple syllable peaks + speech ZCR
+            val talkMidDomScore = 0.55f * normRange(vocalBandRatio, 0.34f, 0.78f) +
+                0.45f * normRange(midBandRatio, 0.20f, 0.62f)
+            val talkSyllableScore = when {
+                syllablePeaks >= 3 -> 1.0f
+                syllablePeaks == 2 -> 0.76f
+                else -> 0.10f
+            }
+            val talkDurScore = when {
+                durationMs in 550L..3500L -> 1.0f
+                durationMs in 450L..549L -> 0.72f
+                else -> normRange(durationMs.toFloat(), 180f, 450f) * 0.35f
+            }
+            val talkZcrScore = if (zeroCrossingRate in 0.045f..0.28f) {
+                1.0f
+            } else {
+                normRange(0.32f - abs(zeroCrossingRate - 0.15f), 0f, 0.22f)
+            }
+            var talkScore = 0.34f * talkMidDomScore +
+                0.34f * talkSyllableScore +
+                0.18f * talkDurScore +
+                0.14f * talkZcrScore
+
+            // Mutual Exclusion Rules
+            val isSharpShortTransient = durationMs <= 700L &&
+                attackMs < 90L &&
+                peakDeltaDb >= 9.0f &&
+                syllablePeaks <= 1
+            if (isSharpShortTransient) {
+                // Short sharp transient impulse -> strongly favor Coughing, suppress Snoring & Dream Talk
+                snoreScore *= 0.25f
+                talkScore *= 0.25f
+            }
+
+            val isLowFreqRumble = durationMs >= 650L &&
+                lowBandRatio >= 0.42f &&
+                lowBandRatio > midBandRatio &&
+                syllablePeaks <= 2
+            if (isLowFreqRumble) {
+                // Dominant low-frequency snore rumble without multi-syllable speech cadence -> penalize Dream Talk
+                talkScore *= 0.30f
+            }
+
+            val isMultiSyllableSpeech = durationMs in 500L..3500L &&
+                syllablePeaks >= 2 &&
+                vocalBandRatio >= 0.42f &&
+                midBandRatio >= 0.22f &&
+                zeroCrossingRate in 0.045f..0.28f
+            if (isMultiSyllableSpeech) {
+                // Modulated multi-syllable vocalization -> not a single cough burst or pure low snore
+                coughScore *= 0.28f
+                if (midBandRatio >= lowBandRatio || syllablePeaks >= 3) {
+                    snoreScore *= 0.38f
+                }
+            }
+
+            // Extra boundary guards against non-speech flat tones, high-frequency rustle, or off-band rumble
+            if (syllablePeaks < 2) {
+                talkScore = min(talkScore * 0.42f, 0.26f)
+            }
+            if (lowBandRatio < midBandRatio) {
+                snoreScore *= 0.62f
+            }
+            if (highBandRatio > 0.50f && durationMs > 700L) {
+                // Sustained high-frequency rustling / static hiss -> falls below confidence into Unclassified
+                snoreScore *= 0.35f
+                talkScore *= 0.35f
+            }
+            if (zeroCrossingRate > 0.24f) {
+                snoreScore *= 0.45f
+            }
+
+            coughScore = coughScore.coerceIn(0f, 1f)
+            snoreScore = snoreScore.coerceIn(0f, 1f)
+            talkScore = talkScore.coerceIn(0f, 1f)
+
+            val ranked = listOf(
+                SleepAudioCategory.COUGHING to coughScore,
+                SleepAudioCategory.SNORING to snoreScore,
+                SleepAudioCategory.DREAM_TALK to talkScore
+            ).sortedByDescending { it.second }
+
+            val winnerLabel = ranked[0].first
+            val winnerScore = ranked[0].second
+            val runnerUpScore = ranked[1].second
+            val margin = (winnerScore - runnerUpScore).coerceAtLeast(0f)
+
+            val finalLabel = if (
+                winnerScore >= MIN_CLASSIFICATION_CONFIDENCE &&
+                margin >= MIN_WINNER_MARGIN &&
+                peakDeltaDb >= TRIGGER_DELTA_DB
+            ) {
+                winnerLabel
+            } else {
+                SleepAudioCategory.UNCLASSIFIED
+            }
+
+            return ClassificationOutcome(
+                finalLabel = finalLabel,
+                confidence = winnerScore,
+                runnerUpScore = runnerUpScore,
+                margin = margin,
+                coughScore = coughScore,
+                snoreScore = snoreScore,
+                talkScore = talkScore,
+                durationMs = durationMs,
+                peakDb = peakDb,
+                avgDb = avgDb,
+                ambientBaselineDb = baselineDb,
+                peakDeltaDb = peakDeltaDb,
+                attackMs = attackMs,
+                crestFactor = crestFactor,
+                zeroCrossingRate = zeroCrossingRate,
+                lowBandEnergyRatio = lowBandRatio,
+                midBandEnergyRatio = midBandRatio,
+                highBandEnergyRatio = highBandRatio,
+                vocalBandEnergyRatio = vocalBandRatio,
+                syllablePeaks = syllablePeaks
+            )
+        }
+
+        private fun countDipSeparatedPeaks(
+            envDb: FloatArray,
+            minPeakFloorDb: Float,
+            minDipDb: Float,
+            minPeakGapFrames: Int
+        ): Int {
+            if (envDb.size < 3) return if ((envDb.maxOrNull() ?: 0f) >= minPeakFloorDb) 1 else 0
+
+            val candidatePeaks = ArrayList<Int>()
+            for (i in 1 until envDb.size - 1) {
+                val v = envDb[i]
+                if (v >= minPeakFloorDb && v >= envDb[i - 1] && v > envDb[i + 1]) {
+                    candidatePeaks.add(i)
+                }
+            }
+            if (candidatePeaks.isEmpty()) {
+                val maxIdx = envDb.indices.maxByOrNull { envDb[it] } ?: return 0
+                return if (envDb[maxIdx] >= minPeakFloorDb) 1 else 0
+            }
+
+            val accepted = ArrayList<Int>()
+            accepted.add(candidatePeaks[0])
+
+            for (k in 1 until candidatePeaks.size) {
+                val curIdx = candidatePeaks[k]
+                val prevIdx = accepted.last()
+                if (curIdx - prevIdx < minPeakGapFrames) {
+                    if (envDb[curIdx] > envDb[prevIdx]) {
+                        accepted[accepted.lastIndex] = curIdx
+                    }
+                    continue
+                }
+
+                var valleyDb = Float.MAX_VALUE
+                for (j in prevIdx..curIdx) {
+                    if (envDb[j] < valleyDb) valleyDb = envDb[j]
+                }
+
+                if (envDb[prevIdx] - valleyDb >= minDipDb && envDb[curIdx] - valleyDb >= minDipDb) {
+                    accepted.add(curIdx)
+                } else if (envDb[curIdx] > envDb[prevIdx]) {
+                    accepted[accepted.lastIndex] = curIdx
+                }
+            }
+            return accepted.size
+        }
+
+        private data class SpectralRatios(
+            val lowBandRatio: Float,   // bins 3..14  (~94–438 Hz, core 80–450 Hz snore band)
+            val midBandRatio: Float,   // bins 15..80 (~469–2500 Hz, core 500–2500 Hz speech band)
+            val highBandRatio: Float,  // bins 81..255 (> 2500 Hz)
+            val vocalBandRatio: Float  // bins 10..80 (~312–2500 Hz, Dream Talk speech energy)
+        )
+
+        private fun computeSpectralBandRatios(samples: DoubleArray): SpectralRatios {
+            if (samples.isEmpty()) return SpectralRatios(0f, 0f, 0f, 0f)
+
+            val hann = DoubleArray(FFT_SIZE) { n ->
+                0.5 * (1.0 - cos(2.0 * PI * n / (FFT_SIZE - 1)))
+            }
+            val maxWindows = 24
+            val step = max(FFT_SIZE / 2, (samples.size - FFT_SIZE).coerceAtLeast(1) / maxWindows)
+            val startPositions = ArrayList<Int>(maxWindows)
+            if (samples.size <= FFT_SIZE) {
+                startPositions.add(0)
+            } else {
+                var pos = 0
+                while (pos + FFT_SIZE <= samples.size && startPositions.size < maxWindows) {
+                    startPositions.add(pos)
+                    pos += step
+                }
+            }
+
+            val re = DoubleArray(FFT_SIZE)
+            val im = DoubleArray(FFT_SIZE)
+            var totalEnergy = 0.0
+            var lowEnergy = 0.0
+            var midEnergy = 0.0
+            var highEnergy = 0.0
+            var vocalEnergy = 0.0
+
+            for (start in startPositions) {
+                val end = min(start + FFT_SIZE, samples.size)
+                val count = (end - start).coerceAtLeast(1)
+                var winMean = 0.0
+                for (i in 0 until count) winMean += samples[start + i]
+                winMean /= count
+
+                for (i in 0 until FFT_SIZE) {
+                    re[i] = if (start + i < samples.size) (samples[start + i] - winMean) * hann[i] else 0.0
+                    im[i] = 0.0
+                }
+
+                fftInPlace(re, im)
+
+                // 16000 / 512 = 31.25 Hz per bin; skip DC & <80 Hz AC/fan hum (bins 0..2)
+                for (bin in 3 until (FFT_SIZE / 2)) {
+                    val power = re[bin] * re[bin] + im[bin] * im[bin]
+                    totalEnergy += power
+                    when {
+                        bin <= 14 -> lowEnergy += power  // ~94–438 Hz (80–450 Hz)
+                        bin <= 80 -> midEnergy += power  // ~469–2500 Hz (500–2500 Hz)
+                        else -> highEnergy += power      // > 2500 Hz
+                    }
+                    if (bin in 10..80) {
+                        vocalEnergy += power             // ~312–2500 Hz
+                    }
+                }
+            }
+
+            val safeTotal = totalEnergy.coerceAtLeast(1e-9)
+            return SpectralRatios(
+                lowBandRatio = (lowEnergy / safeTotal).toFloat().coerceIn(0f, 1f),
+                midBandRatio = (midEnergy / safeTotal).toFloat().coerceIn(0f, 1f),
+                highBandRatio = (highEnergy / safeTotal).toFloat().coerceIn(0f, 1f),
+                vocalBandRatio = (vocalEnergy / safeTotal).toFloat().coerceIn(0f, 1f)
+            )
+        }
+
+        private fun fftInPlace(re: DoubleArray, im: DoubleArray) {
+            val n = re.size
+            var j = 0
+            for (i in 1 until n) {
+                var bit = n shr 1
+                while ((j and bit) != 0) {
+                    j = j xor bit
+                    bit = bit shr 1
+                }
+                j = j xor bit
+                if (i < j) {
+                    val tr = re[i]; re[i] = re[j]; re[j] = tr
+                    val ti = im[i]; im[i] = im[j]; im[j] = ti
+                }
+            }
+
+            var len = 2
+            while (len <= n) {
+                val halfLen = len shr 1
+                val angle = -2.0 * PI / len
+                val wLenRe = cos(angle)
+                val wLenIm = sin(angle)
+                var i = 0
+                while (i < n) {
+                    var wRe = 1.0
+                    var wIm = 0.0
+                    for (k in 0 until halfLen) {
+                        val evenIdx = i + k
+                        val oddIdx = i + k + halfLen
+                        val tRe = wRe * re[oddIdx] - wIm * im[oddIdx]
+                        val tIm = wRe * im[oddIdx] + wIm * re[oddIdx]
+                        re[oddIdx] = re[evenIdx] - tRe
+                        im[oddIdx] = im[evenIdx] - tIm
+                        re[evenIdx] += tRe
+                        im[evenIdx] += tIm
+                        val nextWRe = wRe * wLenRe - wIm * wLenIm
+                        wIm = wRe * wLenIm + wIm * wLenRe
+                        wRe = nextWRe
+                    }
+                    i += len
+                }
+                len = len shl 1
+            }
+        }
+
+        private fun normRange(value: Float, minVal: Float, maxVal: Float): Float {
+            if (maxVal <= minVal) return 0f
+            return ((value - minVal) / (maxVal - minVal)).coerceIn(0f, 1f)
+        }
+
+        private fun fmt1(v: Float): String = String.format(Locale.US, "%.1f", v)
+        private fun fmt2(v: Float): String = String.format(Locale.US, "%.2f", v)
+        private fun fmt3(v: Float): String = String.format(Locale.US, "%.3f", v)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -117,7 +709,7 @@ class SleepAudioMonitor(private val appContext: Context) {
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(FRAME_SAMPLES * 4)
+                ).coerceAtLeast(SAMPLE_RATE) // >= 500ms HAL ring buffer at 16 kHz mono 16-bit
 
                 audioRecord = AudioRecord(
                     MediaRecorder.AudioSource.MIC,
@@ -137,102 +729,127 @@ class SleepAudioMonitor(private val appContext: Context) {
                 _isMonitoring.value = true
 
                 val frameShorts = ShortArray(FRAME_SAMPLES)
-                val ringPreBuffer = ArrayDeque<ShortArray>(PRE_BUFFER_FRAMES + 1)
+                val ringPreFrames = ArrayDeque<Pair<ShortArray, Float>>(PRE_BUFFER_FRAMES + 1)
 
-                var smoothedDb = 36f
-                var noiseFloorDb = 38f
+                var smoothedDb = 45f
+                var noiseFloorDb = 45f
+                var warmupFrameCount = 0
+                var warmupDbSum = 0f
                 var lastUiEmitMs = 0L
+                var cooldownUntilMs = 0L
+                var lastLowFreqEventMs = 0L
 
                 var capturingEvent = false
                 var eventStartMs = 0L
-                var lastActiveMs = 0L
-                var eventPeakDb = 0f
-                var eventDbSum = 0.0
-                var eventFrameCount = 0
-                val eventSamples = ArrayList<Short>(SAMPLE_RATE * 6)
+                var quietTailMs = 0L
+                var baselineAtTriggerDb = 45f
+                val capturedFrames = ArrayList<Pair<ShortArray, Float>>(200)
                 var recordedEventsCount = 0
+                var recordedUnclassifiedCount = 0
 
                 while (isActive) {
                     val readCount = audioRecord.read(frameShorts, 0, FRAME_SAMPLES)
                     if (readCount <= 0) continue
 
                     val frameCopy = frameShorts.copyOf(readCount)
-                    var sumSq = 0.0
-                    for (i in 0 until readCount) {
-                        val s = frameCopy[i].toDouble()
-                        sumSq += s * s
-                    }
-                    val rms = sqrt(sumSq / readCount.coerceAtLeast(1))
-                    val instantDb = if (rms < 1.0) {
-                        28f
-                    } else {
-                        (20.0 * log10(rms / 32768.0) + 96.0).toFloat().coerceIn(26f, 98f)
-                    }
+                    val instantDb = computeFrameDb(frameCopy, readCount)
 
-                    smoothedDb = (smoothedDb * 0.62f) + (instantDb * 0.38f)
+                    if (warmupFrameCount < WARMUP_FRAMES) {
+                        warmupFrameCount++
+                        warmupDbSum += instantDb
+                        noiseFloorDb = (warmupDbSum / warmupFrameCount).coerceIn(26f, 75f)
+                        smoothedDb = noiseFloorDb
+                    } else {
+                        smoothedDb = (smoothedDb * 0.72f) + (instantDb * 0.28f)
+                    }
 
                     val now = System.currentTimeMillis()
-                    if (now - lastUiEmitMs >= 220L) {
-                        _liveDb.value = smoothedDb.toInt().coerceIn(25, 98)
+                    if (now - lastUiEmitMs >= 200L) {
+                        _liveDb.value = smoothedDb.toInt().coerceIn(25, 99)
                         lastUiEmitMs = now
                     }
 
-                    // Gate threshold: adapts gently above quiet room baseline
-                    val gateThresholdDb = maxOf(50f, noiseFloorDb + 11f)
-                    val isLoud = instantDb >= gateThresholdDb
+                    val triggerThresholdDb = maxOf(42f, noiseFloorDb + TRIGGER_DELTA_DB)
+                    val activeFloorDb = noiseFloorDb + ACTIVE_FLOOR_DELTA_DB
+                    val isAboveTrigger = warmupFrameCount >= WARMUP_FRAMES && instantDb >= triggerThresholdDb
+                    val isAboveActiveFloor = instantDb >= activeFloorDb
 
                     if (!capturingEvent) {
-                        // Maintain RAM pre-roll and adapt baseline while room is quiet
-                        if (ringPreBuffer.size >= PRE_BUFFER_FRAMES) {
-                            ringPreBuffer.removeFirst()
+                        if (ringPreFrames.size >= PRE_BUFFER_FRAMES) {
+                            ringPreFrames.removeFirst()
                         }
-                        ringPreBuffer.addLast(frameCopy)
+                        ringPreFrames.addLast(frameCopy to instantDb)
 
-                        if (!isLoud) {
-                            noiseFloorDb = (noiseFloorDb * 0.985f + instantDb * 0.015f).coerceIn(30f, 52f)
-                        } else if (recordedEventsCount < MAX_EVENTS_PER_SESSION) {
-                            // Trigger gated event recording
+                        if (!isAboveTrigger) {
+                            val adaptWeight = if (instantDb < noiseFloorDb) 0.04f else 0.015f
+                            noiseFloorDb = (noiseFloorDb * (1f - adaptWeight) + instantDb * adaptWeight).coerceIn(26f, 75f)
+                        } else if (now >= cooldownUntilMs && recordedEventsCount < MAX_EVENTS_PER_SESSION) {
                             capturingEvent = true
                             eventStartMs = now
-                            lastActiveMs = now
-                            eventPeakDb = instantDb
-                            eventDbSum = instantDb.toDouble()
-                            eventFrameCount = 1
-                            eventSamples.clear()
-                            for (pre in ringPreBuffer) {
-                                for (sample in pre) eventSamples.add(sample)
-                            }
-                            for (sample in frameCopy) eventSamples.add(sample)
+                            quietTailMs = 0L
+                            baselineAtTriggerDb = noiseFloorDb
+                            capturedFrames.clear()
+                            capturedFrames.addAll(ringPreFrames)
+                            capturedFrames.add(frameCopy to instantDb)
                         }
                     } else {
-                        // Continue recording event clip until quiet timeout or max length
-                        for (sample in frameCopy) eventSamples.add(sample)
-                        eventPeakDb = max(eventPeakDb, instantDb)
-                        eventDbSum += instantDb.toDouble()
-                        eventFrameCount++
-
-                        if (isLoud) {
-                            lastActiveMs = now
+                        capturedFrames.add(frameCopy to instantDb)
+                        if (isAboveActiveFloor) {
+                            quietTailMs = 0L
+                        } else {
+                            quietTailMs += FRAME_MS
                         }
 
-                        val elapsedEventMs = now - eventStartMs
-                        val quietForMs = now - lastActiveMs
+                        val elapsedCaptureMs = now - eventStartMs
+                        if (quietTailMs >= QUIET_END_HOLD_MS || elapsedCaptureMs >= MAX_CAPTURE_MS) {
+                            val recurringLowGapMs = if (lastLowFreqEventMs > 0L) (eventStartMs - lastLowFreqEventMs) else Long.MAX_VALUE
+                            val outcome = evaluateFullEvent(
+                                frames = capturedFrames,
+                                baselineDb = baselineAtTriggerDb,
+                                isRecurringBreathCadence = recurringLowGapMs in 1800L..6500L
+                            )
 
-                        if (elapsedEventMs >= MAX_EVENT_MS || quietForMs >= QUIET_HOLD_MS) {
-                            val activeDurationMs = (lastActiveMs - eventStartMs).coerceAtLeast(0L)
-                            if (activeDurationMs >= MIN_EVENT_MS && eventSamples.isNotEmpty()) {
-                                val pcmArray = eventSamples.toShortArray()
-                                val category = classifySleepAudioEvent(pcmArray, activeDurationMs)
-                                val avgDb = (eventDbSum / eventFrameCount.coerceAtLeast(1)).toInt()
-                                val durationSecs = ((pcmArray.size.toFloat() / SAMPLE_RATE.toFloat())).toInt().coerceAtLeast(1)
+                            Log.d(
+                                TAG,
+                                "finalLabel=${outcome.finalLabel}, durationMs=${outcome.durationMs}, " +
+                                    "peakDb=${fmt1(outcome.peakDb)}, avgDb=${fmt1(outcome.avgDb)}, " +
+                                    "ambientBaselineDb=${fmt1(outcome.ambientBaselineDb)}, peakDeltaDb=${fmt1(outcome.peakDeltaDb)}, " +
+                                    "lowBandEnergyRatio=${fmt2(outcome.lowBandEnergyRatio)}, midBandEnergyRatio=${fmt2(outcome.midBandEnergyRatio)}, " +
+                                    "highBandEnergyRatio=${fmt2(outcome.highBandEnergyRatio)}, zeroCrossingRate=${fmt3(outcome.zeroCrossingRate)}, " +
+                                    "syllablePeaks=${outcome.syllablePeaks}, attackMs=${outcome.attackMs}, " +
+                                    "coughScore=${fmt2(outcome.coughScore)}, snoreScore=${fmt2(outcome.snoreScore)}, " +
+                                    "talkScore=${fmt2(outcome.talkScore)}, margin=${fmt2(outcome.margin)}"
+                            )
+
+                            if (outcome.lowBandEnergyRatio >= 0.38f && outcome.durationMs >= 450L) {
+                                lastLowFreqEventMs = eventStartMs
+                            }
+
+                            val isUnclassified = outcome.finalLabel == SleepAudioCategory.UNCLASSIFIED
+                            val shouldSaveClip = outcome.durationMs >= MIN_ACTIVE_MS &&
+                                outcome.peakDeltaDb >= TRIGGER_DELTA_DB &&
+                                (!isUnclassified || recordedUnclassifiedCount < MAX_UNCLASSIFIED_PER_SESSION)
+
+                            if (shouldSaveClip) {
+                                val totalSamples = capturedFrames.sumOf { it.first.size }
+                                val clipSamples = ShortArray(totalSamples)
+                                var offset = 0
+                                for ((fSamples, _) in capturedFrames) {
+                                    System.arraycopy(fSamples, 0, clipSamples, offset, fSamples.size)
+                                    offset += fSamples.size
+                                }
+                                val durationSecs = (outcome.durationMs / 1000f).let {
+                                    if (it < 1f) 1 else it.toInt()
+                                }
 
                                 val savedPath = saveWavClip(
                                     sessionStartMillis = sessionStartMillis,
                                     timestampMillis = eventStartMs,
-                                    samples = pcmArray
+                                    samples = clipSamples
                                 )
                                 if (savedPath != null) {
                                     recordedEventsCount++
+                                    if (isUnclassified) recordedUnclassifiedCount++
                                     val timeFmt = SimpleDateFormat("hh:mm a", Locale.US).apply {
                                         timeZone = TimeZone.getDefault()
                                     }.format(Date(eventStartMs))
@@ -243,18 +860,23 @@ class SleepAudioMonitor(private val appContext: Context) {
                                             sessionStartMillis = sessionStartMillis,
                                             timestampMillis = eventStartMs,
                                             formattedTime = timeFmt,
-                                            category = category,
-                                            peakDb = eventPeakDb.toInt().coerceIn(30, 99),
-                                            avgDb = avgDb.coerceIn(28, 99),
+                                            category = outcome.finalLabel,
+                                            peakDb = outcome.peakDb.toInt().coerceIn(30, 99),
+                                            avgDb = outcome.avgDb.toInt().coerceIn(28, 99),
                                             durationSeconds = durationSecs,
-                                            clipFilePath = savedPath
+                                            clipFilePath = savedPath,
+                                            confidence = outcome.confidence,
+                                            debugScores = "C:${fmt2(outcome.coughScore)} S:${fmt2(outcome.snoreScore)} T:${fmt2(outcome.talkScore)} | " +
+                                                "L:${fmt2(outcome.lowBandEnergyRatio)} M:${fmt2(outcome.midBandEnergyRatio)} | ${outcome.durationMs}ms"
                                         )
                                     )
                                 }
                             }
+
                             capturingEvent = false
-                            eventSamples.clear()
-                            ringPreBuffer.clear()
+                            cooldownUntilMs = now + EVENT_COOLDOWN_MS
+                            capturedFrames.clear()
+                            ringPreFrames.clear()
                         }
                     }
                 }
@@ -282,56 +904,6 @@ class SleepAudioMonitor(private val appContext: Context) {
         _liveDb.value = 0
     }
 
-    /**
-     * Lightweight offline acoustic classifier separating Snoring, Dream Talk, and Coughing
-     * using crest factor (impulsiveness), 1-pole low-band energy ratio, and zero-crossing rate.
-     */
-    private fun classifySleepAudioEvent(samples: ShortArray, activeDurationMs: Long): String {
-        if (samples.isEmpty()) return SleepAudioCategory.DREAM_TALK
-
-        var sumSq = 0.0
-        var lowSumSq = 0.0
-        var peakAbs = 0
-        var zeroCrossings = 0
-
-        // Simple 1-pole IIR low-pass (~450 Hz cutoff at 16 kHz, alpha ~ 0.16)
-        val alpha = 0.16
-        var lpState = 0.0
-        var prevSign = samples[0] >= 0
-
-        for (i in samples.indices) {
-            val s = samples[i].toInt()
-            val absVal = abs(s)
-            if (absVal > peakAbs) peakAbs = absVal
-
-            val d = s.toDouble()
-            sumSq += d * d
-
-            lpState += alpha * (d - lpState)
-            lowSumSq += lpState * lpState
-
-            val sign = s >= 0
-            if (sign != prevSign) {
-                zeroCrossings++
-                prevSign = sign
-            }
-        }
-
-        val rms = sqrt(sumSq / samples.size.coerceAtLeast(1)).coerceAtLeast(1.0)
-        val crestFactor = peakAbs / rms
-        val lowBandRatio = (lowSumSq / sumSq.coerceAtLeast(1.0)).coerceIn(0.0, 1.0)
-        val zcr = zeroCrossings.toDouble() / samples.size.coerceAtLeast(1)
-
-        return when {
-            // Coughing: short sharp high-amplitude burst with broadband/high crest factor
-            crestFactor >= 4.4 && activeDurationMs <= 2200L -> SleepAudioCategory.COUGHING
-            // Snoring: low-frequency dominant rhythmic vibration with lower ZCR
-            lowBandRatio >= 0.54 && zcr <= 0.16 -> SleepAudioCategory.SNORING
-            // Dream Talk: mid/high band speech-like harmonic modulation
-            else -> SleepAudioCategory.DREAM_TALK
-        }
-    }
-
     private fun saveWavClip(
         sessionStartMillis: Long,
         timestampMillis: Long,
@@ -345,18 +917,17 @@ class SleepAudioMonitor(private val appContext: Context) {
             val pcmDataBytes = samples.size * 2
             val byteBuffer = ByteBuffer.allocate(44 + pcmDataBytes).order(ByteOrder.LITTLE_ENDIAN)
 
-            // Standard RIFF/WAVE header
             byteBuffer.put("RIFF".toByteArray(Charsets.US_ASCII))
             byteBuffer.putInt(36 + pcmDataBytes)
             byteBuffer.put("WAVE".toByteArray(Charsets.US_ASCII))
             byteBuffer.put("fmt ".toByteArray(Charsets.US_ASCII))
-            byteBuffer.putInt(16) // Subchunk1Size (PCM)
-            byteBuffer.putShort(1) // AudioFormat = 1 (PCM)
-            byteBuffer.putShort(1) // NumChannels = 1 (Mono)
+            byteBuffer.putInt(16)
+            byteBuffer.putShort(1)
+            byteBuffer.putShort(1)
             byteBuffer.putInt(SAMPLE_RATE)
-            byteBuffer.putInt(SAMPLE_RATE * 2) // ByteRate
-            byteBuffer.putShort(2) // BlockAlign
-            byteBuffer.putShort(16) // BitsPerSample
+            byteBuffer.putInt(SAMPLE_RATE * 2)
+            byteBuffer.putShort(2)
+            byteBuffer.putShort(16)
             byteBuffer.put("data".toByteArray(Charsets.US_ASCII))
             byteBuffer.putInt(pcmDataBytes)
 
@@ -366,6 +937,10 @@ class SleepAudioMonitor(private val appContext: Context) {
 
             FileOutputStream(file).use { fos ->
                 fos.write(byteBuffer.array())
+                fos.flush()
+                try {
+                    fos.fd.sync()
+                } catch (_: Exception) {}
             }
             file.absolutePath
         } catch (e: Exception) {

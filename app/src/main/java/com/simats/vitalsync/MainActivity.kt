@@ -463,10 +463,14 @@ class MainActivity : ComponentActivity() {
                 ).firstOrNull { it.isNotBlank() }
 
                 var currentScreen by rememberSaveable { mutableStateOf(ScreenState.SPLASH) }
+                var sleepRefreshTrigger by remember { mutableIntStateOf(0) }
 
                 val targetNav by MainActivity.pendingNavigation.collectAsState()
+                var homeInitialTab by rememberSaveable { mutableIntStateOf(0) }
                 LaunchedEffect(targetNav) {
                     if (targetNav == "sleep_summary") {
+                        sleepRefreshTrigger++
+                        homeInitialTab = 0
                         currentScreen = ScreenState.SLEEP_DETAIL
                         if (currentEmail.isNotBlank()) {
                             vitalsViewModel.fetchSummary(email = currentEmail)
@@ -478,15 +482,21 @@ class MainActivity : ComponentActivity() {
                         }
                         MainActivity.pendingNavigation.value = null
                     } else if (targetNav == "sleep") {
+                        sleepRefreshTrigger++
+                        homeInitialTab = 0
                         currentScreen = ScreenState.SLEEP_DETAIL
                         MainActivity.pendingNavigation.value = null
                     }
                 }
                 var isNewUser by rememberSaveable { mutableStateOf(false) }
                 var activeReadingType by remember { mutableStateOf(VitalReadingType.HEART_RATE) }
-                var homeInitialTab by rememberSaveable { mutableIntStateOf(0) }
                 var stepsPreviousScreen by rememberSaveable { mutableStateOf(ScreenState.MAIN) }
                 var stepsPreviousTab by rememberSaveable { mutableIntStateOf(0) }
+                var aiChatPreviousScreen by rememberSaveable { mutableStateOf(ScreenState.MAIN) }
+                var aiChatPreviousTab by rememberSaveable { mutableIntStateOf(2) }
+                var vitalDetailPreviousScreen by rememberSaveable { mutableStateOf(ScreenState.MAIN) }
+                var startActivityPreviousScreen by rememberSaveable { mutableStateOf(ScreenState.MAIN) }
+                var changePasswordPreviousScreen by rememberSaveable { mutableStateOf(ScreenState.PRIVACY_SECURITY) }
                 var viewHistoryPreviousScreen by remember { mutableStateOf(ScreenState.START_ACTIVITY) }
 
                 var activeWorkoutSplit by remember { mutableStateOf(WorkoutSplit.PUSH) }
@@ -1232,11 +1242,15 @@ class MainActivity : ComponentActivity() {
                     ScreenState.MAIN
                 )
 
-                BackHandler(enabled = isSubScreen) {
+                BackHandler(enabled = isSubScreen && activeVitalSheet == null) {
                     when (currentScreen) {
                         ScreenState.AI_CHAT -> {
-                            homeInitialTab = 2
-                            currentScreen = ScreenState.MAIN
+                            if (aiChatPreviousScreen == ScreenState.MAIN) {
+                                homeInitialTab = aiChatPreviousTab
+                                currentScreen = ScreenState.MAIN
+                            } else {
+                                currentScreen = aiChatPreviousScreen
+                            }
                         }
                         ScreenState.AI_CHAT_HISTORY -> {
                             currentScreen = ScreenState.AI_CHAT
@@ -1248,10 +1262,22 @@ class MainActivity : ComponentActivity() {
                         ScreenState.HEART_RATE_DETAIL,
                         ScreenState.BLOOD_PRESSURE_DETAIL,
                         ScreenState.SPO2_DETAIL,
+                        ScreenState.BMI_DETAIL -> {
+                            if (vitalDetailPreviousScreen == ScreenState.MAIN) {
+                                homeInitialTab = 0
+                                currentScreen = ScreenState.MAIN
+                            } else {
+                                currentScreen = vitalDetailPreviousScreen
+                            }
+                        }
+                        ScreenState.READING_REVIEW -> {
+                            currentScreen = ScreenState.HEART_RATE_DETAIL
+                        }
                         ScreenState.SLEEP_DETAIL,
                         ScreenState.HYDRATION_DETAIL,
-                        ScreenState.BMI_DETAIL,
-                        ScreenState.VITAL_SIGNS -> {
+                        ScreenState.VITAL_SIGNS,
+                        ScreenState.ACTIVITY_DETAIL,
+                        ScreenState.WEEKLY_REPORT -> {
                             homeInitialTab = 0
                             currentScreen = ScreenState.MAIN
                         }
@@ -1263,8 +1289,12 @@ class MainActivity : ComponentActivity() {
                             currentScreen = ScreenState.BMI_DETAIL
                         }
                         ScreenState.START_ACTIVITY -> {
-                            homeInitialTab = 0
-                            currentScreen = ScreenState.MAIN
+                            if (startActivityPreviousScreen == ScreenState.MAIN) {
+                                homeInitialTab = 0
+                                currentScreen = ScreenState.MAIN
+                            } else {
+                                currentScreen = startActivityPreviousScreen
+                            }
                         }
                         ScreenState.WALKING_TRACKING,
                         ScreenState.RUNNING_TRACKING,
@@ -1280,64 +1310,58 @@ class MainActivity : ComponentActivity() {
                         ScreenState.HEALTH_GOALS,
                         ScreenState.CONNECTED_DEVICES,
                         ScreenState.NOTIFICATIONS,
-                        ScreenState.HEALTH_PERMISSIONS,
-                        ScreenState.DATA_MANAGEMENT,
-                        ScreenState.ABOUT_VITALSINC,
-                        ScreenState.VERSION,
                         ScreenState.HELP_SUPPORT,
                         ScreenState.REMINDERS,
                         ScreenState.PRIVACY_SECURITY -> {
                             homeInitialTab = 3
                             currentScreen = ScreenState.MAIN
                         }
+                        ScreenState.HEALTH_PERMISSIONS,
+                        ScreenState.DATA_MANAGEMENT,
+                        ScreenState.ABOUT_VITALSINC,
+                        ScreenState.VERSION -> {
+                            currentScreen = ScreenState.SETTINGS
+                        }
                         ScreenState.ADD_REMINDER -> {
                             currentScreen = ScreenState.REMINDERS
                         }
                         ScreenState.CHANGE_PASSWORD -> {
-                            currentScreen = ScreenState.PRIVACY_SECURITY
+                            authViewModel.resetChangePasswordState()
+                            currentScreen = changePasswordPreviousScreen
                         }
                         ScreenState.LOGIN_SESSIONS,
                         ScreenState.PRIVACY_POLICY -> {
                             currentScreen = ScreenState.PRIVACY_SECURITY
                         }
                         ScreenState.PASSWORD_CHANGED_SUCCESS -> {
-                            currentScreen = ScreenState.PRIVACY_SECURITY
+                            authViewModel.resetChangePasswordState()
+                            currentScreen = if (authViewModel.isLoggedIn()) changePasswordPreviousScreen else ScreenState.LOGIN
+                        }
+                        ScreenState.CREATE_CUSTOM_EXERCISE -> {
+                            currentScreen = ScreenState.EXERCISE_LIBRARY
+                        }
+                        ScreenState.EXERCISE_LIBRARY -> {
+                            currentScreen = ScreenState.ACTIVE_WORKOUT
                         }
                         ScreenState.GYM_SPLIT_SELECT,
-                        ScreenState.EXERCISE_LIBRARY,
-                        ScreenState.CREATE_CUSTOM_EXERCISE,
                         ScreenState.ACTIVE_WORKOUT,
-                        ScreenState.WORKOUT_HISTORY -> {
+                        ScreenState.WORKOUT_HISTORY,
+                        ScreenState.NUTRITION_DASHBOARD,
+                        ScreenState.FITNESS_PROGRESS -> {
                             homeInitialTab = 4
                             currentScreen = ScreenState.MAIN
                         }
-                        ScreenState.NUTRITION_DASHBOARD -> {
-                            homeInitialTab = 0
-                            currentScreen = ScreenState.MAIN
-                        }
                         ScreenState.FOOD_SEARCH,
-                        ScreenState.CREATE_CUSTOM_FOOD,
-                        ScreenState.FOOD_DETAILS,
                         ScreenState.DAILY_MEAL_HISTORY,
                         ScreenState.NUTRITION_SETTINGS -> {
                             currentScreen = ScreenState.NUTRITION_DASHBOARD
                         }
-                        ScreenState.FITNESS_PROGRESS -> {
-                            homeInitialTab = 0
-                            currentScreen = ScreenState.MAIN
+                        ScreenState.CREATE_CUSTOM_FOOD,
+                        ScreenState.FOOD_DETAILS -> {
+                            currentScreen = ScreenState.FOOD_SEARCH
                         }
                         ScreenState.ADD_READING -> {
                             currentScreen = ScreenState.VITAL_SIGNS
-                        }
-                        ScreenState.READING_REVIEW -> {
-                            currentScreen = ScreenState.ADD_READING
-                        }
-                        ScreenState.ACTIVITY_DETAIL -> {
-                            currentScreen = ScreenState.START_ACTIVITY
-                        }
-                        ScreenState.WEEKLY_REPORT -> {
-                            homeInitialTab = 0
-                            currentScreen = ScreenState.MAIN
                         }
                         ScreenState.SIGNUP,
                         ScreenState.FORGOT_PASSWORD -> {
@@ -1346,7 +1370,10 @@ class MainActivity : ComponentActivity() {
                         ScreenState.PROFILE_SETUP -> {
                             currentScreen = ScreenState.SIGNUP
                         }
-                        else -> {}
+                        else -> {
+                            homeInitialTab = 0
+                            currentScreen = ScreenState.MAIN
+                        }
                     }
                 }
 
@@ -1613,15 +1640,27 @@ class MainActivity : ComponentActivity() {
                                     showAiInsights = appSettingsState.aiInsights,
                                     onWellnessScoreClick = { currentScreen = ScreenState.WEEKLY_REPORT },
                                     onVitalsClick = { currentScreen = ScreenState.VITAL_SIGNS },
-                                    onHeartRateClick = { currentScreen = ScreenState.HEART_RATE_DETAIL },
-                                    onBloodPressureClick = { currentScreen = ScreenState.BLOOD_PRESSURE_DETAIL },
-                                    onSpO2Click = { currentScreen = ScreenState.SPO2_DETAIL },
+                                    onHeartRateClick = {
+                                        vitalDetailPreviousScreen = ScreenState.MAIN
+                                        currentScreen = ScreenState.HEART_RATE_DETAIL
+                                    },
+                                    onBloodPressureClick = {
+                                        vitalDetailPreviousScreen = ScreenState.MAIN
+                                        currentScreen = ScreenState.BLOOD_PRESSURE_DETAIL
+                                    },
+                                    onSpO2Click = {
+                                        vitalDetailPreviousScreen = ScreenState.MAIN
+                                        currentScreen = ScreenState.SPO2_DETAIL
+                                    },
                                     onStepsClick = {
                                         stepsPreviousScreen = ScreenState.MAIN
                                         stepsPreviousTab = homeInitialTab
                                         currentScreen = ScreenState.STEP_COUNT_DETAIL
                                     },
-                                    onActivityClick = { currentScreen = ScreenState.START_ACTIVITY },
+                                    onActivityClick = {
+                                        startActivityPreviousScreen = ScreenState.MAIN
+                                        currentScreen = ScreenState.START_ACTIVITY
+                                    },
                                     onSleepClick = { currentScreen = ScreenState.SLEEP_DETAIL },
                                     onHydrationClick = { currentScreen = ScreenState.HYDRATION_DETAIL },
                                     onPersonalInformationClick = { currentScreen = ScreenState.PERSONAL_INFORMATION },
@@ -1661,7 +1700,11 @@ class MainActivity : ComponentActivity() {
                                         activityViewModel.clearSummaryError()
                                         profileViewModel.clearProfileError()
                                     },
-                                    onAskAiClick = { currentScreen = ScreenState.AI_CHAT },
+                                    onAskAiClick = {
+                                        aiChatPreviousScreen = ScreenState.MAIN
+                                        aiChatPreviousTab = homeInitialTab
+                                        currentScreen = ScreenState.AI_CHAT
+                                    },
                                     onStartWorkoutSplitClick = { currentScreen = ScreenState.GYM_SPLIT_SELECT },
                                     onOpenNutritionTrackerClick = { currentScreen = ScreenState.NUTRITION_DASHBOARD },
                                     onOpenProgressAnalyticsClick = { currentScreen = ScreenState.FITNESS_PROGRESS },
@@ -1857,8 +1900,12 @@ class MainActivity : ComponentActivity() {
                                     userEmail = currentEmail,
                                     viewModel = aiViewModel,
                                     onBackClick = {
-                                        homeInitialTab = 2
-                                        currentScreen = ScreenState.MAIN
+                                        if (aiChatPreviousScreen == ScreenState.MAIN) {
+                                            homeInitialTab = aiChatPreviousTab
+                                            currentScreen = ScreenState.MAIN
+                                        } else {
+                                            currentScreen = aiChatPreviousScreen
+                                        }
                                     },
                                     onChatHistoryClick = { currentScreen = ScreenState.AI_CHAT_HISTORY }
                                 )
@@ -2178,6 +2225,7 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onChangePasswordClick = {
                                         authViewModel.clearChangePasswordError()
+                                        changePasswordPreviousScreen = ScreenState.PRIVACY_SECURITY
                                         currentScreen = ScreenState.CHANGE_PASSWORD
                                     },
                                     onLoginSessionsClick = { currentScreen = ScreenState.LOGIN_SESSIONS },
@@ -2226,6 +2274,7 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onChangePasswordClick = {
                                         authViewModel.clearChangePasswordError()
+                                        changePasswordPreviousScreen = ScreenState.SETTINGS
                                         currentScreen = ScreenState.CHANGE_PASSWORD
                                     },
                                     onHealthPermissionsClick = { currentScreen = ScreenState.HEALTH_PERMISSIONS },
@@ -2243,7 +2292,7 @@ class MainActivity : ComponentActivity() {
                                     successMessage = changePasswordState.successMessage,
                                     onBackClick = {
                                         authViewModel.resetChangePasswordState()
-                                        currentScreen = ScreenState.PRIVACY_SECURITY
+                                        currentScreen = changePasswordPreviousScreen
                                     },
                                     onSubmit = { email, currentPassword, newPassword, confirmPassword ->
                                         authViewModel.changePassword(
@@ -2267,7 +2316,7 @@ class MainActivity : ComponentActivity() {
                                     isFromProfile = authViewModel.isLoggedIn(),
                                     onContinueClick = {
                                         authViewModel.resetChangePasswordState()
-                                        currentScreen = if (authViewModel.isLoggedIn()) ScreenState.PRIVACY_SECURITY else ScreenState.LOGIN
+                                        currentScreen = if (authViewModel.isLoggedIn()) changePasswordPreviousScreen else ScreenState.LOGIN
                                     }
                                 )
                             }
@@ -2332,13 +2381,6 @@ class MainActivity : ComponentActivity() {
                             }
                             ScreenState.HELP_SUPPORT -> {
                                 HelpSupportScreen(
-                                    onSubmitInquiry = { subject, message ->
-                                        profileViewModel.submitSupportTicket(
-                                            subject = subject,
-                                            message = message,
-                                            email = currentEmail
-                                        )
-                                    },
                                     onBackClick = {
                                         homeInitialTab = 3
                                         currentScreen = ScreenState.MAIN
@@ -2372,11 +2414,26 @@ class MainActivity : ComponentActivity() {
                                         homeInitialTab = 0
                                         currentScreen = ScreenState.MAIN
                                     },
-                                    onAskAiClick = { currentScreen = ScreenState.AI_CHAT },
-                                    onHeartRateClick = { currentScreen = ScreenState.HEART_RATE_DETAIL },
-                                    onBloodPressureClick = { currentScreen = ScreenState.BLOOD_PRESSURE_DETAIL },
-                                    onSpO2Click = { currentScreen = ScreenState.SPO2_DETAIL },
-                                    onBmiClick = { currentScreen = ScreenState.BMI_DETAIL },
+                                    onAskAiClick = {
+                                        aiChatPreviousScreen = ScreenState.VITAL_SIGNS
+                                        currentScreen = ScreenState.AI_CHAT
+                                    },
+                                    onHeartRateClick = {
+                                        vitalDetailPreviousScreen = ScreenState.VITAL_SIGNS
+                                        currentScreen = ScreenState.HEART_RATE_DETAIL
+                                    },
+                                    onBloodPressureClick = {
+                                        vitalDetailPreviousScreen = ScreenState.VITAL_SIGNS
+                                        currentScreen = ScreenState.BLOOD_PRESSURE_DETAIL
+                                    },
+                                    onSpO2Click = {
+                                        vitalDetailPreviousScreen = ScreenState.VITAL_SIGNS
+                                        currentScreen = ScreenState.SPO2_DETAIL
+                                    },
+                                    onBmiClick = {
+                                        vitalDetailPreviousScreen = ScreenState.VITAL_SIGNS
+                                        currentScreen = ScreenState.BMI_DETAIL
+                                    },
                                     onAddReadingClick = {
                                         vitalsViewModel.resetManualLogState()
                                         activeVitalSheet = VitalReadingType.HEART_RATE
@@ -2403,8 +2460,12 @@ class MainActivity : ComponentActivity() {
                                     readings = liveRecentReadings,
                                     showAiInsights = appSettingsState.aiInsights,
                                     onBackClick = {
-                                        homeInitialTab = 0
-                                        currentScreen = ScreenState.MAIN
+                                        if (vitalDetailPreviousScreen == ScreenState.MAIN) {
+                                            homeInitialTab = 0
+                                            currentScreen = ScreenState.MAIN
+                                        } else {
+                                            currentScreen = vitalDetailPreviousScreen
+                                        }
                                     },
                                     onAddReadingClick = {
                                         vitalsViewModel.resetManualLogState()
@@ -2449,8 +2510,7 @@ class MainActivity : ComponentActivity() {
                                     currentValue = valStr,
                                     usualRange = rangeStr,
                                     onBackClick = {
-                                        homeInitialTab = 0
-                                        currentScreen = ScreenState.MAIN
+                                        currentScreen = ScreenState.HEART_RATE_DETAIL
                                     },
                                     onRecheckClick = {
                                         currentScreen = ScreenState.ADD_READING
@@ -2469,7 +2529,10 @@ class MainActivity : ComponentActivity() {
                                         homeInitialTab = 0
                                         currentScreen = ScreenState.MAIN
                                     },
-                                    onStartActivityClick = { currentScreen = ScreenState.START_ACTIVITY },
+                                    onStartActivityClick = {
+                                        startActivityPreviousScreen = ScreenState.ACTIVITY_DETAIL
+                                        currentScreen = ScreenState.START_ACTIVITY
+                                    },
                                     onViewHistoryClick = {
                                         viewHistoryPreviousScreen = ScreenState.START_ACTIVITY
                                         currentScreen = ScreenState.VIEW_HISTORY
@@ -2486,8 +2549,12 @@ class MainActivity : ComponentActivity() {
                                     runningStats = runningStats,
                                     cyclingStats = cyclingStats,
                                     onBackClick = {
-                                        homeInitialTab = 0
-                                        currentScreen = ScreenState.MAIN
+                                        if (startActivityPreviousScreen == ScreenState.MAIN) {
+                                            homeInitialTab = 0
+                                            currentScreen = ScreenState.MAIN
+                                        } else {
+                                            currentScreen = startActivityPreviousScreen
+                                        }
                                     },
                                     onRefreshStatsClick = {
                                         repository.clearActivitySessionRecords()
@@ -2798,6 +2865,7 @@ class MainActivity : ComponentActivity() {
                                     userId = profileState.userId.takeIf { it > 0 },
                                     userEmail = currentEmail,
                                     showAiInsights = appSettingsState.aiInsights,
+                                    refreshTrigger = sleepRefreshTrigger,
                                     onSleepLogged = {
                                         if (currentEmail.isNotBlank()) {
                                             vitalsViewModel.fetchSummary(email = currentEmail)
@@ -2837,8 +2905,12 @@ class MainActivity : ComponentActivity() {
                                     status = if (bpSummary != null && bpSummary.systolic > 0) bpSummary.status else "No data available",
                                     readings = liveRecentReadings,
                                     onBackClick = {
-                                        homeInitialTab = 0
-                                        currentScreen = ScreenState.MAIN
+                                        if (vitalDetailPreviousScreen == ScreenState.MAIN) {
+                                            homeInitialTab = 0
+                                            currentScreen = ScreenState.MAIN
+                                        } else {
+                                            currentScreen = vitalDetailPreviousScreen
+                                        }
                                     },
                                     onAddReadingClick = {
                                         vitalsViewModel.resetManualLogState()
@@ -2882,8 +2954,12 @@ class MainActivity : ComponentActivity() {
                                     initialPercentage = effectiveSpo2Pct ?: 0,
                                     readings = liveRecentReadings,
                                     onBackClick = {
-                                        homeInitialTab = 0
-                                        currentScreen = ScreenState.MAIN
+                                        if (vitalDetailPreviousScreen == ScreenState.MAIN) {
+                                            homeInitialTab = 0
+                                            currentScreen = ScreenState.MAIN
+                                        } else {
+                                            currentScreen = vitalDetailPreviousScreen
+                                        }
                                     },
                                     onAddReadingClick = {
                                         vitalsViewModel.resetManualLogState()
@@ -2974,8 +3050,12 @@ class MainActivity : ComponentActivity() {
                                     heightCm = if (userHeightCm.isNotBlank()) userHeightCm else "--",
                                     weightKg = if (userWeightKg.isNotBlank()) userWeightKg else "--",
                                     onBackClick = {
-                                        homeInitialTab = 0
-                                        currentScreen = ScreenState.MAIN
+                                        if (vitalDetailPreviousScreen == ScreenState.MAIN) {
+                                            homeInitialTab = 0
+                                            currentScreen = ScreenState.MAIN
+                                        } else {
+                                            currentScreen = vitalDetailPreviousScreen
+                                        }
                                     },
                                     onUpdateMetricsClick = { currentScreen = ScreenState.UPDATE_METRICS }
                                 )

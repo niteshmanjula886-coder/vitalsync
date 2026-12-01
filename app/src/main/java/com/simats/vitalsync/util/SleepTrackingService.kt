@@ -153,17 +153,30 @@ class SleepTrackingService : Service() {
 
         periodicUpdateJob?.cancel()
         periodicUpdateJob = scope.launch {
+            var tickCount = 0
             while (isActive) {
-                delay(60_000L)
+                delay(15_000L)
+                tickCount++
                 val current = sessionManager.sessionState.value
                 if (current.isActive) {
-                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                    nm?.notify(NOTIFICATION_ID, buildTrackingNotification(current))
+                    sessionManager.checkpointActiveSession(applicationContext)
+                    if (tickCount % 4 == 0) {
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                        nm?.notify(NOTIFICATION_ID, buildTrackingNotification(current))
+                    }
                 }
             }
         }
 
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        val sessionManager = SleepSessionManager.getInstance(applicationContext)
+        if (sessionManager.sessionState.value.isActive) {
+            sessionManager.checkpointActiveSession(applicationContext)
+        }
     }
 
     private fun registerScreenReceiver() {
