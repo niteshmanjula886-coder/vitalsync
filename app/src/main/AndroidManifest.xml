@@ -13,7 +13,9 @@
     <!-- Foreground Service & Notifications -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -102,15 +104,22 @@
             </intent-filter>
         </receiver>
 
-        <!-- Sleep Tracker Alarm Receiver -->
+        <!-- Sleep Tracker Lock-Screen Bedside Activity -->
+        <activity
+            android:name=".ui.vitals.SleepActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:showWhenLocked="true"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.Vitalsync"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode" />
+
+        <!-- Sleep Tracker Alarm & Boot Receiver -->
         <receiver
             android:name=".util.SleepAlarmReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="com.simats.vitalsync.ACTION_WAKE_UP_ALARM" />
-                <action android:name="com.simats.vitalsync.ACTION_SNOOZE_ALARM" />
-                <action android:name="com.simats.vitalsync.ACTION_SNOOZE_ALARM_FIRED" />
-                <action android:name="com.simats.vitalsync.ACTION_TURN_OFF_ALARM" />
                 <action android:name="com.simats.vitalsync.ACTION_STOP_SLEEP" />
                 <action android:name="com.simats.vitalsync.ACTION_BEDTIME_REMINDER" />
                 <action android:name="com.simats.vitalsync.ACTION_STOP_BEDTIME" />
@@ -121,12 +130,12 @@
 
         <!-- Sleep Tracker Foreground Service -->
         <service
-            android:name=".util.SleepTrackerService"
+            android:name=".util.SleepTrackingService"
             android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse|microphone">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Sleep tracking timer and wake-up alarm" />
+                android:value="Background sleep tracking, ambient audio event detection, and screen-on bedside display trigger" />
         </service>
 
         <service

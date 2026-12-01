@@ -237,31 +237,13 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         checkSleepNavigation(intent)
-        handleSleepLockScreenWake(intent)
-    }
-
-    private fun handleSleepLockScreenWake(intent: Intent?) {
-        val isSleepAlarm = intent?.action == SleepSessionManager.ACTION_OPEN_SLEEP ||
-                SleepSessionManager.getInstance(applicationContext).sessionState.value.isAlarmRinging
-        if (isSleepAlarm) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                setShowWhenLocked(true)
-                setTurnScreenOn(true)
-            } else {
-                @Suppress("DEPRECATION")
-                window.addFlags(
-                    android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                    android.view.WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
-                )
-            }
-            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
     }
 
     private fun checkSleepNavigation(intent: Intent?) {
         val nav = intent?.getStringExtra("navigate_to")
-        if (nav == "sleep" || intent?.action == SleepSessionManager.ACTION_OPEN_SLEEP) {
+        if (nav == "sleep_summary" || intent?.action == SleepSessionManager.ACTION_OPEN_SLEEP_SUMMARY) {
+            pendingNavigation.value = "sleep_summary"
+        } else if (nav == "sleep") {
             pendingNavigation.value = "sleep"
         }
     }
@@ -271,7 +253,6 @@ class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         checkSleepNavigation(intent)
-        handleSleepLockScreenWake(intent)
         
         // Configure edge-to-edge system bars so content and themes flow properly
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -485,7 +466,18 @@ class MainActivity : ComponentActivity() {
 
                 val targetNav by MainActivity.pendingNavigation.collectAsState()
                 LaunchedEffect(targetNav) {
-                    if (targetNav == "sleep") {
+                    if (targetNav == "sleep_summary") {
+                        currentScreen = ScreenState.SLEEP_DETAIL
+                        if (currentEmail.isNotBlank()) {
+                            vitalsViewModel.fetchSummary(email = currentEmail)
+                            profileViewModel.fetchWeeklyHealthReport(email = currentEmail)
+                            aiViewModel.loadWeeklyTrends(
+                                userId = profileState.userId.takeIf { it > 0 },
+                                email = currentEmail
+                            )
+                        }
+                        MainActivity.pendingNavigation.value = null
+                    } else if (targetNav == "sleep") {
                         currentScreen = ScreenState.SLEEP_DETAIL
                         MainActivity.pendingNavigation.value = null
                     }

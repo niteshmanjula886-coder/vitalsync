@@ -1,7 +1,13 @@
 package com.simats.vitalsync.ui.vitals
 
+import android.Manifest
 import android.app.TimePickerDialog
+import android.content.Intent
+import android.media.MediaPlayer
+import android.text.format.DateFormat
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -42,8 +48,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -53,7 +61,6 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -78,6 +85,10 @@ import com.simats.vitalsync.data.local.SessionManager
 import com.simats.vitalsync.data.model.vitals.LogSleepRequest
 import com.simats.vitalsync.data.model.vitals.SleepLogEntryDto
 import com.simats.vitalsync.data.network.RetrofitClient
+import com.simats.vitalsync.util.SleepAmbientSoundPlayer
+import com.simats.vitalsync.util.SleepAudioCategory
+import com.simats.vitalsync.util.SleepAudioEvent
+import com.simats.vitalsync.util.SleepAudioMonitor
 import com.simats.vitalsync.util.SleepSessionManager
 import com.simats.vitalsync.ui.theme.CarbonDarkBackground
 import com.simats.vitalsync.ui.theme.CarbonDarkBorder
@@ -97,9 +108,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 
 @Composable
 fun SleepDetailScreen(
@@ -123,7 +136,7 @@ fun SleepDetailScreen(
         userEmail.ifBlank { sessionManager.getUserEmail() ?: "" }
     }
 
-    // Time Pickers State (Default: Bedtime 10:30 PM [22:30], Wake 06:30 AM [06:30])
+    // Manual Log Time Pickers State (separate from Bedtime Sleep Tracker alarm time)
     var bedHour by remember { mutableIntStateOf(22) }
     var bedMinute by remember { mutableIntStateOf(30) }
 
@@ -133,22 +146,55 @@ fun SleepDetailScreen(
     // Live Sleep Tracking Session Manager & State
     val sleepSessionManager = remember { SleepSessionManager.getInstance(context) }
     val liveSessionState by sleepSessionManager.sessionState.collectAsState()
-    var liveAlarmEnabled by remember { mutableStateOf(liveSessionState.alarmEnabled) }
+    val savedAudioEvents by sleepSessionManager.savedAudioEvents.collectAsState()
+    val activeAudioEvents by sleepSessionManager.currentSessionAudioEvents.collectAsState()
 
-    // Dynamic timer tick for updating countdowns
+    var selectedAmbientSound by remember { mutableStateOf(liveSessionState.selectedAmbientSound) }
+    var showSoundSelectorDialog by remember { mutableStateOf(false) }
+
+    var hasMicPermission by remember { mutableStateOf(SleepAudioMonitor.hasRecordPermission(context)) }
+    var pendingLaunchSleepAfterMicPrompt by remember { mutableStateOf(false) }
+
+    val startSleepAndOpenBedside = {
+        sleepSessionManager.startSleepSession(
+            context = context,
+            wakeHour = liveSessionState.targetWakeHour,
+            wakeMinute = liveSessionState.targetWakeMinute,
+            alarmEnabled = liveSessionState.alarmEnabled,
+            ambientSound = selectedAmbientSound,
+            userId = resolvedUserId,
+            userEmail = resolvedEmail
+        )
+        context.startActivity(Intent(context, SleepActivity::class.java))
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasMicPermission = granted
+        if (!granted) {
+            Toast.makeText(
+                context,
+                "Microphone denied — sleep tracking will continue without audio event detection",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        if (pendingLaunchSleepAfterMicPrompt) {
+            pendingLaunchSleepAfterMicPrompt = false
+            startSleepAndOpenBedside()
+        }
+    }
+
     var currentTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(liveAlarmEnabled, liveSessionState.isActive) {
+    LaunchedEffect(liveSessionState.alarmEnabled, liveSessionState.isActive) {
         while (true) {
-            delay(15_000L)
+            delay(30_000L)
             currentTick = System.currentTimeMillis()
         }
     }
 
-    // Keep local picker states synced with active session
-    LaunchedEffect(liveSessionState.targetWakeHour, liveSessionState.targetWakeMinute, liveSessionState.alarmEnabled) {
-        wakeHour = liveSessionState.targetWakeHour
-        wakeMinute = liveSessionState.targetWakeMinute
-        liveAlarmEnabled = liveSessionState.alarmEnabled
+    LaunchedEffect(liveSessionState.selectedAmbientSound) {
+        selectedAmbientSound = liveSessionState.selectedAmbientSound
     }
 
     var isRecordedSaved by remember { mutableStateOf(false) }
@@ -515,7 +561,7 @@ fun SleepDetailScreen(
 
                 Text(
                     text = if (isRecordedSaved) "$displayProgressPercent% of ${targetSleepMinutes / 60}h daily target • ${qualityPresentation.medicalMeaning}"
-                    else "0% of ${targetSleepMinutes / 60}h daily target • Tap Start Sleep or Log below",
+                    else "0% of ${targetSleepMinutes / 60}h daily target • Tap Sleep Now or Log below",
                     fontSize = 12.sp,
                     color = if (isDark) CarbonDarkTextSecondary else Color(0xFF4B5563),
                     fontWeight = FontWeight.Medium
@@ -562,7 +608,7 @@ fun SleepDetailScreen(
         Spacer(modifier = Modifier.height(20.dp))
 
         // ---------------------------------------------------------------------
-        // LIVE SLEEP TRACKER & WAKE-UP ALARM CARD (Background Timer + 2-Min Snooze)
+        // BEDTIME SLEEP TRACKER ("Sleep Now" -> Background Service + Lock-Screen Display)
         // ---------------------------------------------------------------------
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -586,7 +632,28 @@ fun SleepDetailScreen(
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 if (!liveSessionState.isActive) {
-                    // --- IDLE STATE: CONFIGURE & START LIVE SLEEP SESSION ---
+                    // --- IDLE STATE: MANUAL "SET TIME" ALARM, AUDIO PERMISSION, SOUNDS & "SLEEP NOW" ---
+                    val alarmHour = liveSessionState.targetWakeHour
+                    val alarmMinute = liveSessionState.targetWakeMinute
+                    val alarmEnabled = liveSessionState.alarmEnabled
+                    val openAlarmPicker = {
+                        TimePickerDialog(
+                            context,
+                            { _, h, m ->
+                                sleepSessionManager.updateWakeAlarmTime(
+                                    context = context,
+                                    newWakeHour = h,
+                                    newWakeMinute = m,
+                                    newAlarmEnabled = true
+                                )
+                                currentTick = System.currentTimeMillis()
+                            },
+                            alarmHour,
+                            alarmMinute,
+                            DateFormat.is24HourFormat(context)
+                        ).show()
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -602,7 +669,7 @@ fun SleepDetailScreen(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "Live Sleep Tracker & Alarm",
+                                    text = "Bedtime Sleep Tracker",
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827),
@@ -611,7 +678,7 @@ fun SleepDetailScreen(
                                 )
                             }
                             Text(
-                                text = "Track sleep in background with live timer, alarm & 2-min snooze",
+                                text = "Background tracking with dimmed bedside lock-screen display",
                                 fontSize = 12.sp,
                                 color = if (isDark) CarbonDarkTextSecondary else Color(0xFF6B7280),
                                 modifier = Modifier.padding(top = 2.dp)
@@ -620,165 +687,250 @@ fun SleepDetailScreen(
 
                         Spacer(modifier = Modifier.width(10.dp))
 
-                        // Alarm ON/OFF Switch Pill
+                        // Alarm ON/OFF Pill
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(
-                                    if (liveAlarmEnabled) (if (isDark) Color(0xFF134E4A) else VitalTealDark.copy(alpha = 0.15f))
+                                    if (alarmEnabled) (if (isDark) Color(0xFF134E4A) else VitalTealDark.copy(alpha = 0.15f))
                                     else if (isDark) CarbonDarkSurfaceVariant else Color(0xFFF1F5F9)
                                 )
-                                .clickable { liveAlarmEnabled = !liveAlarmEnabled }
+                                .clickable {
+                                    sleepSessionManager.updateWakeAlarmTime(
+                                        context = context,
+                                        newWakeHour = alarmHour,
+                                        newWakeMinute = alarmMinute,
+                                        newAlarmEnabled = !alarmEnabled
+                                    )
+                                }
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
-                                    imageVector = if (liveAlarmEnabled) Icons.Rounded.Alarm else Icons.Rounded.AlarmOff,
+                                    imageVector = if (alarmEnabled) Icons.Rounded.Alarm else Icons.Rounded.AlarmOff,
                                     contentDescription = null,
                                     modifier = Modifier.size(13.dp),
-                                    tint = if (liveAlarmEnabled) (if (isDark) Color(0xFF5EEAD4) else VitalTealDark) else (if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B))
+                                    tint = if (alarmEnabled) (if (isDark) Color(0xFF5EEAD4) else VitalTealDark) else (if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B))
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = if (liveAlarmEnabled) "Alarm ON" else "Alarm OFF",
+                                    text = if (alarmEnabled) "Alarm ON" else "Alarm OFF",
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (liveAlarmEnabled) (if (isDark) Color(0xFF5EEAD4) else VitalTealDark) else (if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B))
+                                    color = if (alarmEnabled) (if (isDark) Color(0xFF5EEAD4) else VitalTealDark) else (if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B))
                                 )
                             }
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
 
-                    // Wake-Up Alarm Time (Full-Width Interactive Selector)
-                    Box(
+                    // Row 1: Manual Wake-Up Alarm Time + "Set Time" Control
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
                             .background(
-                                if (liveAlarmEnabled) (if (isDark) CarbonDarkSurfaceVariant else Color(0xFFF8FAFC))
+                                if (alarmEnabled) (if (isDark) CarbonDarkSurfaceVariant else Color(0xFFF8FAFC))
                                 else (if (isDark) CarbonDarkSurfaceVariant.copy(alpha = 0.5f) else Color(0xFFF1F5F9))
                             )
-                            .clickable {
-                                TimePickerDialog(
-                                    context,
-                                    { _, h, m ->
-                                        wakeHour = h
-                                        wakeMinute = m
-                                    },
-                                    wakeHour,
-                                    wakeMinute,
-                                    false
-                                ).show()
-                            }
-                            .padding(14.dp)
+                            .clickable { openAlarmPicker() }
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            // Top Row: Header label on left, "Tap to change" on right
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Alarm,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp),
-                                        tint = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "Wake-Up Alarm Time",
-                                        fontSize = 12.sp,
-                                        color = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B),
-                                        fontWeight = FontWeight.SemiBold,
-                                        softWrap = false,
-                                        maxLines = 1
-                                    )
-                                }
-
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(start = 8.dp)
-                                ) {
-                                    Text(
-                                        text = if (liveAlarmEnabled) "Tap to change" else "Alarm disabled",
-                                        fontSize = 12.sp,
-                                        color = if (liveAlarmEnabled) (if (isDark) Color(0xFF5EEAD4) else VitalTealDark) else (if (isDark) CarbonDarkTextSecondary else Color(0xFF94A3B8)),
-                                        fontWeight = FontWeight.Medium,
-                                        softWrap = false,
-                                        maxLines = 1
-                                    )
-                                    if (liveAlarmEnabled) {
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Icon(
-                                            imageVector = Icons.Rounded.Edit,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(13.dp),
-                                            tint = if (isDark) Color(0xFF5EEAD4) else VitalTealDark
-                                        )
-                                    }
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(8.dp))
-
-                            // Bottom Row: Large wake time + countdown badge
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Alarm,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                    tint = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = formattedWakeTime,
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827),
+                                    text = "Wake-up Alarm",
+                                    fontSize = 12.sp,
+                                    color = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B),
+                                    fontWeight = FontWeight.SemiBold,
                                     softWrap = false,
                                     maxLines = 1
                                 )
+                            }
 
-                                if (liveAlarmEnabled) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (isDark) Color(0xFF134E4A) else VitalTealDark.copy(alpha = 0.12f))
-                                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                                    ) {
-                                        Text(
-                                            text = sleepSessionManager.formatAlarmCountdown(wakeHour, wakeMinute, currentTick),
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = if (isDark) Color(0xFF5EEAD4) else VitalTealDark,
-                                            softWrap = false,
-                                            maxLines = 1
-                                        )
-                                    }
+                            Spacer(modifier = Modifier.height(4.dp))
+
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = if (alarmEnabled) {
+                                        SleepSessionManager.formatLocalAlarmTime(context, alarmHour, alarmMinute)
+                                    } else {
+                                        "Off"
+                                    },
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (alarmEnabled) {
+                                        if (isDark) CarbonDarkTextPrimary else Color(0xFF111827)
+                                    } else {
+                                        if (isDark) CarbonDarkTextSecondary else Color(0xFF94A3B8)
+                                    },
+                                    softWrap = false,
+                                    maxLines = 1
+                                )
+                                if (alarmEnabled) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = sleepSessionManager.formatAlarmCountdown(alarmHour, alarmMinute, currentTick),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (isDark) Color(0xFF5EEAD4) else VitalTealDark,
+                                        softWrap = false,
+                                        maxLines = 1
+                                    )
                                 }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(10.dp))
+
+                        // "Set Time" Button
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isDark) Color(0xFF134E4A) else VitalTealDark.copy(alpha = 0.14f))
+                                .clickable { openAlarmPicker() }
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Schedule,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                    tint = if (isDark) Color(0xFF5EEAD4) else VitalTealDark
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "Set Time",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isDark) Color(0xFF5EEAD4) else VitalTealDark,
+                                    softWrap = false,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
 
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Row 2: Sounds & Music Selector
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (isDark) CarbonDarkSurfaceVariant else Color(0xFFF8FAFC))
+                            .clickable { showSoundSelectorDialog = true }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = if (selectedAmbientSound == "Off") Icons.Rounded.MusicNote else Icons.Rounded.GraphicEq,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = if (selectedAmbientSound != "Off") (if (isDark) Color(0xFF5EEAD4) else VitalTealDark) else (if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B))
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Sounds & Music",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isDark) CarbonDarkTextPrimary else Color(0xFF1F2937)
+                            )
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = selectedAmbientSound,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (selectedAmbientSound != "Off") (if (isDark) Color(0xFF5EEAD4) else VitalTealDark) else (if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B))
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.ChevronRight,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = if (isDark) CarbonDarkTextSecondary else Color(0xFF94A3B8)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Row 3: Sleep Audio Detection Permission Status
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (isDark) CarbonDarkSurfaceVariant else Color(0xFFF8FAFC))
+                            .clickable {
+                                if (!hasMicPermission) {
+                                    pendingLaunchSleepAfterMicPrompt = false
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = if (hasMicPermission) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = if (hasMicPermission) (if (isDark) Color(0xFF34D399) else Color(0xFF059669)) else Color(0xFFF59E0B)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Audio Events (Snore, Talk, Cough)",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isDark) CarbonDarkTextPrimary else Color(0xFF1F2937),
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(8.dp))
+
+                        Text(
+                            text = if (hasMicPermission) "Ready" else "Enable Mic",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (hasMicPermission) (if (isDark) Color(0xFF34D399) else Color(0xFF059669)) else Color(0xFFF59E0B),
+                            softWrap = false,
+                            maxLines = 1
+                        )
+                    }
+
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    // "▶ Start Sleep" Button
+                    // Primary CTA: "Sleep Now"
                     Button(
                         onClick = {
-                            sleepSessionManager.startSleepSession(
-                                context = context,
-                                wakeHour = wakeHour,
-                                wakeMinute = wakeMinute,
-                                alarmEnabled = liveAlarmEnabled,
-                                userId = resolvedUserId,
-                                userEmail = resolvedEmail
-                            )
-                            Toast.makeText(
-                                context,
-                                if (liveAlarmEnabled) "Sleep tracker started! Wake-up alarm set for $formattedWakeTime"
-                                else "Sleep tracker started! Running in background",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            val micNow = SleepAudioMonitor.hasRecordPermission(context)
+                            hasMicPermission = micNow
+                            if (!micNow) {
+                                pendingLaunchSleepAfterMicPrompt = true
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else {
+                                startSleepAndOpenBedside()
+                            }
                         },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -791,14 +943,14 @@ fun SleepDetailScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = Icons.Rounded.PlayArrow,
+                                imageVector = Icons.Rounded.Bedtime,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp),
                                 tint = Color.White
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Start Sleep",
+                                text = "Sleep Now",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -806,7 +958,7 @@ fun SleepDetailScreen(
                     }
 
                 } else {
-                    // --- ACTIVE STATE: LIVE ELAPSED TIMER & ALARM CONTROLS ---
+                    // --- ACTIVE STATE: BACKGROUND TRACKER RUNNING ---
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -817,38 +969,16 @@ fun SleepDetailScreen(
                                 modifier = Modifier
                                     .size(10.dp)
                                     .clip(CircleShape)
-                                    .background(if (liveSessionState.isAlarmRinging) Color(0xFFDC2626) else Color(0xFF16A34A))
+                                    .background(Color(0xFF34D399))
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (liveSessionState.isAlarmRinging) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Alarm,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp),
-                                        tint = Color(0xFFDC2626)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                } else if (liveSessionState.isSnoozed) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Snooze,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp),
-                                        tint = if (isDark) CarbonDarkPurpleAccent else Color(0xFF7E22CE)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                }
-                                Text(
-                                    text = if (liveSessionState.isAlarmRinging) "ALARM IS RINGING!"
-                                    else if (liveSessionState.isSnoozed) "SNOOZED (2 MIN)"
-                                    else "SLEEP TRACKER ACTIVE",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (liveSessionState.isAlarmRinging) Color(0xFFDC2626)
-                                    else if (isDark) CarbonDarkPurpleAccent else Color(0xFF7E22CE),
-                                    letterSpacing = 0.5.sp
-                                )
-                            }
+                            Text(
+                                text = "SLEEP TRACKER · RUNNING",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isDark) CarbonDarkPurpleAccent else Color(0xFF7E22CE),
+                                letterSpacing = 0.5.sp
+                            )
                         }
 
                         val startTimeStr = remember(liveSessionState.sleepStartMillis) {
@@ -867,362 +997,54 @@ fun SleepDetailScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Big Live Elapsed Time Display
                     val elapsedFormatted = formatElapsedTimer(liveSessionState.elapsedSeconds)
                     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
                         Text(
                             text = elapsedFormatted,
-                            fontSize = 42.sp,
+                            fontSize = 40.sp,
                             fontWeight = FontWeight.ExtraBold,
                             color = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827),
                             letterSpacing = 1.sp
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Live sleep elapsed • VitalSync sleep tracker is running",
+                            text = "Tracking sleep in background",
                             fontSize = 12.sp,
                             color = if (isDark) CarbonDarkTextSecondary else Color(0xFF4B5563)
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    // Scheduled Alarm Status Line (Adjustable While Sleep Session Is Running)
-                    val targetWakeFmt = formatTime12Hour(liveSessionState.targetWakeHour, liveSessionState.targetWakeMinute)
-                    val activeAlarmCountdown = sleepSessionManager.formatAlarmCountdown(
-                        liveSessionState.targetWakeHour,
-                        liveSessionState.targetWakeMinute,
-                        currentTick
-                    )
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (isDark) CarbonDarkSurfaceVariant else Color.White.copy(alpha = 0.9f))
-                            .clickable {
-                                TimePickerDialog(
-                                    context,
-                                    { _, h, m ->
-                                        wakeHour = h
-                                        wakeMinute = m
-                                        sleepSessionManager.updateWakeAlarm(
-                                            context = context,
-                                            newWakeHour = h,
-                                            newWakeMinute = m,
-                                            newAlarmEnabled = true
-                                        )
-                                        val cd = sleepSessionManager.formatAlarmCountdown(h, m, System.currentTimeMillis())
-                                        Toast.makeText(
-                                            context,
-                                            "Alarm updated to ${formatTime12Hour(h, m)} • $cd",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    },
-                                    liveSessionState.targetWakeHour,
-                                    liveSessionState.targetWakeMinute,
-                                    false
-                                ).show()
-                            }
-                            .padding(horizontal = 14.dp, vertical = 12.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = if (liveSessionState.alarmEnabled) Icons.Rounded.Alarm else Icons.Rounded.AlarmOff,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(15.dp),
-                                        tint = if (liveSessionState.alarmEnabled) (if (isDark) Color(0xFF5EEAD4) else VitalTealDark) else (if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B))
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = if (liveSessionState.alarmEnabled) "Wake-up Alarm: ${targetWakeFmt.replace(" ", "\u00A0")}" else "Wake-up Alarm: Disabled",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isDark) CarbonDarkTextPrimary else Color(0xFF1F2937),
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                                    )
-                                }
-
-                                if (liveSessionState.alarmEnabled) {
-                                    Spacer(modifier = Modifier.height(3.dp))
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            text = activeAlarmCountdown,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = if (isDark) Color(0xFF5EEAD4) else VitalTealDark
-                                        )
-                                        if (liveSessionState.isSnoozed) {
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text(
-                                                text = "• Rings in ${formatSnoozeRemaining(liveSessionState.snoozeUntilMillis)}",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = Color(0xFFD97706)
-                                            )
-                                        }
-                                    }
-                                } else {
-                                    Spacer(modifier = Modifier.height(3.dp))
-                                    Text(
-                                        text = "Tap to set alarm time",
-                                        fontSize = 11.5.sp,
-                                        color = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B)
-                                    )
-                                }
-                            }
-
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                // Tap to Edit Pill / Hint
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (isDark) CarbonDarkSurface else Color(0xFFF1F5F9))
-                                        .padding(horizontal = 8.dp, vertical = 5.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Edit,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(12.dp),
-                                        tint = if (isDark) Color(0xFF5EEAD4) else VitalTealDark
-                                    )
-                                    Spacer(modifier = Modifier.width(3.dp))
-                                    Text(
-                                        text = "Change",
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (isDark) Color(0xFF5EEAD4) else VitalTealDark
-                                    )
-                                }
-
-                                // Toggle Alarm ON / OFF while running
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(
-                                            if (liveSessionState.alarmEnabled) (if (isDark) Color(0xFF134E4A) else VitalTealDark.copy(alpha = 0.15f))
-                                            else (if (isDark) CarbonDarkSurface else Color(0xFFE2E8F0))
-                                        )
-                                        .clickable {
-                                            val toggled = !liveSessionState.alarmEnabled
-                                            sleepSessionManager.updateWakeAlarm(
-                                                context = context,
-                                                newWakeHour = liveSessionState.targetWakeHour,
-                                                newWakeMinute = liveSessionState.targetWakeMinute,
-                                                newAlarmEnabled = toggled
-                                            )
-                                            Toast.makeText(
-                                                context,
-                                                if (toggled) "Alarm enabled for $targetWakeFmt" else "Alarm disabled",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 5.dp)
-                                ) {
-                                    Text(
-                                        text = if (liveSessionState.alarmEnabled) "ON" else "OFF",
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (liveSessionState.alarmEnabled) (if (isDark) Color(0xFF5EEAD4) else VitalTealDark) else (if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B))
-                                    )
-                                }
-                            }
-                        }
-                    }
-
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    // Action Buttons based on alarm ringing / snooze / normal tracking
-                    if (liveSessionState.isAlarmRinging) {
-                        // Alarm Ringing -> Show Snooze (2 min) & Turn Off / Awake buttons
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Button(
-                                onClick = {
-                                    sleepSessionManager.snoozeAlarm(context)
-                                    Toast.makeText(context, "Alarm snoozed for 2 minutes", Toast.LENGTH_SHORT).show()
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp),
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFFF59E0B),
-                                    contentColor = Color.White
-                                )
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Snooze,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                        tint = Color.White
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "Snooze (2 min)",
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
+                    Button(
+                        onClick = {
+                            val sleepIntent = Intent(context, SleepActivity::class.java).apply {
+                                putExtra(SleepActivity.EXTRA_FROM_SCREEN_ON, true)
                             }
-
-                            Button(
-                                onClick = {
-                                    sleepSessionManager.turnOffAlarmAndLog(context) { rec ->
-                                        isRecordedSaved = true
-                                        loggedDurationMinutes = rec.durationMinutes
-                                        loggedBedtime = rec.bedtime
-                                        loggedWakeTime = rec.wakeTime
-                                        parseFormattedTimeToHourMinute(rec.bedtime)?.let { (h, m) -> bedHour = h; bedMinute = m }
-                                        parseFormattedTimeToHourMinute(rec.wakeTime)?.let { (h, m) -> wakeHour = h; wakeMinute = m }
-                                        showSuccessToast = true
-                                        sleepHistory = (listOf(
-                                            SleepLogEntryDto(
-                                                date = rec.dateString,
-                                                durationMinutes = rec.durationMinutes,
-                                                sleepScore = rec.sleepScore,
-                                                quality = rec.qualityLabel
-                                            )
-                                        ) + sleepHistory.filterNot { it.date == rec.dateString }).take(7)
-                                        onSleepLogged()
-                                    }
-                                    Toast.makeText(context, "Good morning! Sleep logged successfully", Toast.LENGTH_SHORT).show()
-                                },
-                                modifier = Modifier
-                                    .weight(1.2f)
-                                    .height(48.dp),
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = VitalTealDark,
-                                    contentColor = Color.White
-                                )
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.WbSunny,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                        tint = Color.White
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "Turn Off / Awake",
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        }
-                    } else if (liveSessionState.isSnoozed) {
-                        // Snoozed State -> Allow Turn Off early or let it ring again
-                        Button(
-                            onClick = {
-                                sleepSessionManager.turnOffAlarmAndLog(context) { rec ->
-                                    isRecordedSaved = true
-                                    loggedDurationMinutes = rec.durationMinutes
-                                    loggedBedtime = rec.bedtime
-                                    loggedWakeTime = rec.wakeTime
-                                    parseFormattedTimeToHourMinute(rec.bedtime)?.let { (h, m) -> bedHour = h; bedMinute = m }
-                                    parseFormattedTimeToHourMinute(rec.wakeTime)?.let { (h, m) -> wakeHour = h; wakeMinute = m }
-                                    showSuccessToast = true
-                                    sleepHistory = (listOf(
-                                        SleepLogEntryDto(
-                                            date = rec.dateString,
-                                            durationMinutes = rec.durationMinutes,
-                                            sleepScore = rec.sleepScore,
-                                            quality = rec.qualityLabel
-                                        )
-                                    ) + sleepHistory.filterNot { it.date == rec.dateString }).take(7)
-                                    onSleepLogged()
-                                }
-                                Toast.makeText(context, "Good morning! Sleep logged successfully", Toast.LENGTH_SHORT).show()
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = VitalTealDark,
-                                contentColor = Color.White
+                            context.startActivity(sleepIntent)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VitalTealDark,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.Bedtime,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp),
+                                tint = Color.White
                             )
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Rounded.WbSunny,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                    tint = Color.White
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "Turn Off Alarm & Log Sleep",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    } else {
-                        // Normal Active Session -> Early Wake ("Stop Sleep")
-                        Button(
-                            onClick = {
-                                sleepSessionManager.stopSleepEarly(context) { rec ->
-                                    isRecordedSaved = true
-                                    loggedDurationMinutes = rec.durationMinutes
-                                    loggedBedtime = rec.bedtime
-                                    loggedWakeTime = rec.wakeTime
-                                    parseFormattedTimeToHourMinute(rec.bedtime)?.let { (h, m) -> bedHour = h; bedMinute = m }
-                                    parseFormattedTimeToHourMinute(rec.wakeTime)?.let { (h, m) -> wakeHour = h; wakeMinute = m }
-                                    showSuccessToast = true
-                                    sleepHistory = (listOf(
-                                        SleepLogEntryDto(
-                                            date = rec.dateString,
-                                            durationMinutes = rec.durationMinutes,
-                                            sleepScore = rec.sleepScore,
-                                            quality = rec.qualityLabel
-                                        )
-                                    ) + sleepHistory.filterNot { it.date == rec.dateString }).take(7)
-                                    onSleepLogged()
-                                }
-                                Toast.makeText(context, "Sleep session saved!", Toast.LENGTH_SHORT).show()
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFFBE185D), // Deep Rose / Berry
-                                contentColor = Color.White
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Open Bedside Sleep Screen",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
                             )
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Rounded.WbSunny,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                    tint = Color.White
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "Stop Sleep (I'm Awake)",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
                         }
                     }
                 }
@@ -1841,6 +1663,20 @@ fun SleepDetailScreen(
 
         Spacer(modifier = Modifier.height(20.dp))
 
+        // Sleep Audio Events Review Card (Snoring, Dream Talk, Coughing)
+        val reviewEvents = if (liveSessionState.isActive) activeAudioEvents else savedAudioEvents
+        SleepAudioEventsSection(
+            events = reviewEvents,
+            hasMicPermission = hasMicPermission,
+            isDark = isDark,
+            onRequestMicPermission = {
+                pendingLaunchSleepAfterMicPrompt = false
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        )
+
+        Spacer(modifier = Modifier.height(20.dp))
+
         // Recent Sleep Logs Card with Quality Badges (Excellent / Optimal / Fair / Poor)
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -2170,20 +2006,92 @@ fun SleepDetailScreen(
             containerColor = if (isDark) CarbonDarkSurface else Color.White
         )
     }
+
+    if (showSoundSelectorDialog) {
+        AlertDialog(
+            onDismissRequest = { showSoundSelectorDialog = false },
+            title = {
+                Text(
+                    text = "Sounds & Music",
+                    fontWeight = FontWeight.Bold,
+                    color = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827)
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SleepAmbientSoundPlayer.AVAILABLE_SOUNDS.forEach { sound ->
+                        val isSelected = selectedAmbientSound == sound
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (isSelected) (if (isDark) Color(0xFF134E4A) else VitalTealDark.copy(alpha = 0.12f))
+                                    else (if (isDark) CarbonDarkSurfaceVariant else Color(0xFFF8FAFC))
+                                )
+                                .clickable {
+                                    selectedAmbientSound = sound
+                                    sleepSessionManager.updateAmbientSound(sound)
+                                    showSoundSelectorDialog = false
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = if (sound == "Off") Icons.AutoMirrored.Rounded.VolumeOff else Icons.Rounded.MusicNote,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = if (isSelected) (if (isDark) Color(0xFF5EEAD4) else VitalTealDark) else (if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B))
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = sound,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827)
+                                )
+                            }
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Selected",
+                                    modifier = Modifier.size(18.dp),
+                                    tint = if (isDark) Color(0xFF5EEAD4) else VitalTealDark
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSoundSelectorDialog = false }) {
+                    Text("Close", color = if (isDark) CarbonDarkTextSecondary else Color(0xFF6B7280))
+                }
+            },
+            containerColor = if (isDark) CarbonDarkSurface else Color.White
+        )
+    }
 }
 
 private fun formatTime12Hour(hour24: Int, minute: Int): String {
-    val cal = Calendar.getInstance().apply {
+    val tz = TimeZone.getDefault()
+    val cal = Calendar.getInstance(tz).apply {
         set(Calendar.HOUR_OF_DAY, hour24)
         set(Calendar.MINUTE, minute)
     }
-    return SimpleDateFormat("hh:mm a", Locale.US).format(cal.time)
+    return SimpleDateFormat("hh:mm a", Locale.US).apply {
+        timeZone = tz
+    }.format(cal.time)
 }
 
 private fun parseFormattedTimeToHourMinute(timeStr: String): Pair<Int, Int>? {
     return try {
-        val date = SimpleDateFormat("hh:mm a", Locale.US).parse(timeStr) ?: return null
-        val cal = Calendar.getInstance().apply { time = date }
+        val tz = TimeZone.getDefault()
+        val sdf = SimpleDateFormat("hh:mm a", Locale.US).apply { timeZone = tz }
+        val date = sdf.parse(timeStr) ?: return null
+        val cal = Calendar.getInstance(tz).apply { time = date }
         Pair(cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))
     } catch (_: Exception) {
         null
@@ -2195,13 +2103,6 @@ private fun formatElapsedTimer(totalSeconds: Long): String {
     val mins = (totalSeconds % 3600) / 60
     val secs = totalSeconds % 60
     return String.format(Locale.US, "%02d:%02d:%02d", hrs, mins, secs)
-}
-
-private fun formatSnoozeRemaining(snoozeUntilMillis: Long): String {
-    val remainingSecs = ((snoozeUntilMillis - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
-    val mins = remainingSecs / 60
-    val secs = remainingSecs % 60
-    return String.format(Locale.US, "%02d:%02d", mins, secs)
 }
 
 @Composable
@@ -2330,6 +2231,298 @@ private fun QualityThresholdRow(
                 color = color
             )
         }
+    }
+}
+
+@Composable
+private fun SleepAudioEventsSection(
+    events: List<SleepAudioEvent>,
+    hasMicPermission: Boolean,
+    isDark: Boolean,
+    onRequestMicPermission: () -> Unit
+) {
+    val context = LocalContext.current
+    var playingEventId by remember { mutableStateOf<String?>(null) }
+    var mediaPlayerRef by remember { mutableStateOf<MediaPlayer?>(null) }
+
+    fun stopPlayback() {
+        try {
+            mediaPlayerRef?.let { mp ->
+                if (mp.isPlaying) mp.stop()
+                mp.reset()
+                mp.release()
+            }
+        } catch (_: Exception) {
+        } finally {
+            mediaPlayerRef = null
+            playingEventId = null
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            stopPlayback()
+        }
+    }
+
+    val snoreCount = events.count { it.category == SleepAudioCategory.SNORING }
+    val talkCount = events.count { it.category == SleepAudioCategory.DREAM_TALK }
+    val coughCount = events.count { it.category == SleepAudioCategory.COUGHING }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = if (isDark) CarbonDarkSurface else Color.White),
+        border = BorderStroke(1.dp, if (isDark) CarbonDarkBorder else Color.Transparent),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Column(modifier = Modifier.padding(18.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = if (isDark) CarbonDarkPurpleAccent else Color(0xFF7C3AED)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Sleep Audio Events",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827)
+                    )
+                }
+
+                Text(
+                    text = "${events.size} recorded",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B)
+                )
+            }
+
+            Text(
+                text = "Local ambient audio clips gated by dB spikes (Snoring, Dream Talk, Coughing):",
+                fontSize = 12.sp,
+                color = if (isDark) CarbonDarkTextSecondary else Color(0xFF6B7280),
+                modifier = Modifier.padding(top = 3.dp)
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // 3 Category Summary Chips
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AudioCategoryCountChip(
+                    label = SleepAudioCategory.SNORING,
+                    count = snoreCount,
+                    color = Color(0xFF818CF8),
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
+                )
+                AudioCategoryCountChip(
+                    label = SleepAudioCategory.DREAM_TALK,
+                    count = talkCount,
+                    color = Color(0xFF34D399),
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
+                )
+                AudioCategoryCountChip(
+                    label = SleepAudioCategory.COUGHING,
+                    count = coughCount,
+                    color = Color(0xFFF59E0B),
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            if (!hasMicPermission && events.isEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (isDark) CarbonDarkSurfaceVariant else Color(0xFFFEF3C7))
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MicOff,
+                            contentDescription = null,
+                            tint = Color(0xFFD97706),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Grant microphone access to record snoring, dream talk, or cough clips.",
+                            fontSize = 12.sp,
+                            color = if (isDark) CarbonDarkTextPrimary else Color(0xFF78350F)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    TextButton(
+                        onClick = onRequestMicPermission,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "Enable",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
+                        )
+                    }
+                }
+            } else if (events.isEmpty()) {
+                Text(
+                    text = "No sleep audio spikes detected yet. Sound clips above room noise are saved automatically during Sleep Now sessions.",
+                    fontSize = 12.5.sp,
+                    color = if (isDark) CarbonDarkTextSecondary else Color(0xFF6B7280)
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    events.take(15).forEach { evt ->
+                        val isPlaying = playingEventId == evt.id
+                        val badgeColor = when (evt.category) {
+                            SleepAudioCategory.SNORING -> Color(0xFF818CF8)
+                            SleepAudioCategory.COUGHING -> Color(0xFFF59E0B)
+                            else -> Color(0xFF34D399)
+                        }
+                        val badgeIcon = when (evt.category) {
+                            SleepAudioCategory.SNORING -> Icons.Rounded.Bedtime
+                            SleepAudioCategory.COUGHING -> Icons.Rounded.GraphicEq
+                            else -> Icons.Rounded.RecordVoiceOver
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (isDark) CarbonDarkSurfaceVariant else Color(0xFFF8FAFC))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(badgeColor.copy(alpha = 0.16f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = badgeIcon,
+                                        contentDescription = null,
+                                        tint = badgeColor,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        text = "${evt.category} · ${evt.formattedTime}",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827),
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                    Text(
+                                        text = "Peak ${evt.peakDb}dB · Avg ${evt.avgDb}dB · ${evt.durationSeconds}s",
+                                        fontSize = 11.5.sp,
+                                        color = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B)
+                                    )
+                                }
+                            }
+
+                            IconButton(
+                                onClick = {
+                                    if (isPlaying) {
+                                        stopPlayback()
+                                    } else {
+                                        stopPlayback()
+                                        val clipFile = File(evt.clipFilePath)
+                                        if (!clipFile.exists()) {
+                                            Toast.makeText(context, "Audio clip unavailable", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            try {
+                                                val player = MediaPlayer().apply {
+                                                    setDataSource(evt.clipFilePath)
+                                                    setOnCompletionListener { stopPlayback() }
+                                                    prepare()
+                                                    start()
+                                                }
+                                                mediaPlayerRef = player
+                                                playingEventId = evt.id
+                                            } catch (_: Exception) {
+                                                stopPlayback()
+                                                Toast.makeText(context, "Unable to play audio clip", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (isPlaying) "Stop" else "Play",
+                                    tint = badgeColor,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioCategoryCountChip(
+    label: String,
+    count: Int,
+    color: Color,
+    isDark: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (isDark) CarbonDarkSurfaceVariant else color.copy(alpha = 0.09f))
+            .padding(horizontal = 8.dp, vertical = 9.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "$count",
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Bold,
+            color = color
+        )
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (isDark) CarbonDarkTextSecondary else Color(0xFF475569),
+            maxLines = 1,
+            softWrap = false
+        )
     }
 }
 

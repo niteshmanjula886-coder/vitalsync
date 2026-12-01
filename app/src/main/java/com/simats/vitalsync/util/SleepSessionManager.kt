@@ -6,15 +6,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Build
+import android.text.format.DateFormat
 import android.util.Log
 import com.simats.vitalsync.data.FitnessRepository
 import com.simats.vitalsync.data.SleepRecord
 import com.simats.vitalsync.data.model.vitals.LogSleepRequest
 import com.simats.vitalsync.data.network.RetrofitClient
 import com.simats.vitalsync.ui.theme.SleepColorStandards
+import com.simats.vitalsync.ui.vitals.SleepActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,9 +31,10 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 
 /**
- * State representing an active sleep session with timer, alarm, and snooze information.
+ * State representing a live background sleep tracking session and user sleep preferences.
  */
 data class SleepSessionState(
     val isActive: Boolean = false,
@@ -39,17 +43,15 @@ data class SleepSessionState(
     val targetWakeHour: Int = 6,
     val targetWakeMinute: Int = 30,
     val alarmEnabled: Boolean = true,
-    val isAlarmRinging: Boolean = false,
-    val isSnoozed: Boolean = false,
-    val snoozeUntilMillis: Long = 0L,
-    val snoozeCount: Int = 0,
+    val selectedAmbientSound: String = "Off",
+    val isAlarmTriggered: Boolean = false,
     val isBedtimeRinging: Boolean = false,
     val lastCompletedRecord: SleepRecord? = null
 )
 
 /**
- * Singleton manager coordinating live sleep sessions, background timers,
- * AlarmManager scheduling, 2-minute snooze cycles, and session logging.
+ * Singleton manager coordinating background sleep sessions, foreground tracking service lifecycle,
+ * screen-wake brightness signals, alarm window scheduling, ambient sounds, and offline-first logging.
  */
 class SleepSessionManager private constructor(private val appContext: Context) {
 
@@ -58,25 +60,20 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         private const val PREFS_NAME = "vitalsync_sleep_session_prefs"
 
         const val ACTION_WAKE_UP_ALARM = "com.simats.vitalsync.ACTION_WAKE_UP_ALARM"
-        const val ACTION_SNOOZE_ALARM = "com.simats.vitalsync.ACTION_SNOOZE_ALARM"
-        const val ACTION_SNOOZE_ALARM_FIRED = "com.simats.vitalsync.ACTION_SNOOZE_ALARM_FIRED"
-        const val ACTION_TURN_OFF_ALARM = "com.simats.vitalsync.ACTION_TURN_OFF_ALARM"
         const val ACTION_STOP_SLEEP = "com.simats.vitalsync.ACTION_STOP_SLEEP"
         const val ACTION_BEDTIME_REMINDER = "com.simats.vitalsync.ACTION_BEDTIME_REMINDER"
         const val ACTION_STOP_BEDTIME = "com.simats.vitalsync.ACTION_STOP_BEDTIME"
-        const val ACTION_OPEN_SLEEP = "com.simats.vitalsync.ACTION_OPEN_SLEEP"
+        const val ACTION_OPEN_SLEEP_SUMMARY = "com.simats.vitalsync.ACTION_OPEN_SLEEP_SUMMARY"
 
         const val ALARM_REQ_CODE_WAKE = 7001
-        const val ALARM_REQ_CODE_SNOOZE = 7002
         const val ALARM_REQ_CODE_BEDTIME = 7003
+
+        const val MIN_SLEEP_SAVE_SECONDS = 10 * 60L
 
         private const val KEY_BEDTIME_REMINDER_ENABLED = "key_bedtime_reminder_enabled"
         private const val KEY_BEDTIME_HOUR = "key_bedtime_hour"
         private const val KEY_BEDTIME_MINUTE = "key_bedtime_minute"
         private const val KEY_BEDTIME_MODE = "key_bedtime_mode"
-
-        // 2 Minutes Snooze in milliseconds
-        const val SNOOZE_INTERVAL_MS = 2 * 60 * 1000L
 
         @Volatile
         private var instance: SleepSessionManager? = null
@@ -86,19 +83,123 @@ class SleepSessionManager private constructor(private val appContext: Context) {
                 instance ?: SleepSessionManager(context.applicationContext).also { instance = it }
             }
         }
+
+        fun formatTime12Hour(hour24: Int, minute: Int): String {
+            val tz = TimeZone.getDefault()
+            val cal = Calendar.getInstance(tz).apply {
+                set(Calendar.HOUR_OF_DAY, hour24)
+                set(Calendar.MINUTE, minute)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            return SimpleDateFormat("hh:mm a", Locale.US).apply {
+                timeZone = tz
+            }.format(cal.time)
+        }
+
+        fun formatLocalAlarmTime(context: Context, hour24: Int, minute: Int): String {
+            val tz = TimeZone.getDefault()
+            val cal = Calendar.getInstance(tz).apply {
+                set(Calendar.HOUR_OF_DAY, hour24)
+                set(Calendar.MINUTE, minute)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            val pattern = if (DateFormat.is24HourFormat(context)) "HH:mm" else "hh:mm a"
+            return SimpleDateFormat(pattern, Locale.getDefault()).apply {
+                timeZone = tz
+            }.format(cal.time)
+        }
     }
 
     private val prefs: SharedPreferences = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val scope = CoroutineScope(Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var timerJob: Job? = null
 
     private val _sessionState = MutableStateFlow(loadStateFromPrefs())
     val sessionState: StateFlow<SleepSessionState> = _sessionState.asStateFlow()
 
+    private val _brightnessRestoreSignal = MutableStateFlow(0L)
+    val brightnessRestoreSignal: StateFlow<Long> = _brightnessRestoreSignal.asStateFlow()
+
+    private val _liveDb = MutableStateFlow(0)
+    val liveDb: StateFlow<Int> = _liveDb.asStateFlow()
+
+    private val _isAudioMonitoring = MutableStateFlow(false)
+    val isAudioMonitoring: StateFlow<Boolean> = _isAudioMonitoring.asStateFlow()
+
+    private val _currentSessionAudioEvents = MutableStateFlow(loadAudioEventsFromPrefs("key_active_audio_events"))
+    val currentSessionAudioEvents: StateFlow<List<SleepAudioEvent>> = _currentSessionAudioEvents.asStateFlow()
+
+    private val _savedAudioEvents = MutableStateFlow(loadAudioEventsFromPrefs("key_saved_audio_events"))
+    val savedAudioEvents: StateFlow<List<SleepAudioEvent>> = _savedAudioEvents.asStateFlow()
+
     init {
         if (_sessionState.value.isActive) {
             startTicker()
         }
+    }
+
+    fun notifyScreenWoken() {
+        _brightnessRestoreSignal.value = System.currentTimeMillis()
+    }
+
+    fun updateLiveAudioTelemetry(db: Int, monitoring: Boolean) {
+        _liveDb.value = db
+        _isAudioMonitoring.value = monitoring
+    }
+
+    @Synchronized
+    fun addSessionAudioEvent(event: SleepAudioEvent) {
+        val updated = (_currentSessionAudioEvents.value + event).takeLast(40)
+        _currentSessionAudioEvents.value = updated
+        saveAudioEventsToPrefs("key_active_audio_events", updated)
+    }
+
+    private fun loadAudioEventsFromPrefs(key: String): List<SleepAudioEvent> {
+        val raw = prefs.getString(key, "[]") ?: "[]"
+        return try {
+            val array = JSONArray(raw)
+            val list = mutableListOf<SleepAudioEvent>()
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                list.add(
+                    SleepAudioEvent(
+                        id = obj.optString("id", ""),
+                        sessionStartMillis = obj.optLong("session_start_millis", 0L),
+                        timestampMillis = obj.optLong("timestamp_millis", 0L),
+                        formattedTime = obj.optString("formatted_time", ""),
+                        category = obj.optString("category", SleepAudioCategory.DREAM_TALK),
+                        peakDb = obj.optInt("peak_db", 0),
+                        avgDb = obj.optInt("avg_db", 0),
+                        durationSeconds = obj.optInt("duration_seconds", 1),
+                        clipFilePath = obj.optString("clip_file_path", "")
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveAudioEventsToPrefs(key: String, events: List<SleepAudioEvent>) {
+        val array = JSONArray()
+        events.forEach { evt ->
+            val obj = JSONObject().apply {
+                put("id", evt.id)
+                put("session_start_millis", evt.sessionStartMillis)
+                put("timestamp_millis", evt.timestampMillis)
+                put("formatted_time", evt.formattedTime)
+                put("category", evt.category)
+                put("peak_db", evt.peakDb)
+                put("avg_db", evt.avgDb)
+                put("duration_seconds", evt.durationSeconds)
+                put("clip_file_path", evt.clipFilePath)
+            }
+            array.put(obj)
+        }
+        prefs.edit().putString(key, array.toString()).apply()
     }
 
     private fun loadStateFromPrefs(): SleepSessionState {
@@ -107,10 +208,8 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         val wakeHour = prefs.getInt("key_wake_hour", 6)
         val wakeMinute = prefs.getInt("key_wake_minute", 30)
         val alarmEnabled = prefs.getBoolean("key_alarm_enabled", true)
-        val isAlarmRinging = prefs.getBoolean("key_is_alarm_ringing", false)
-        val isSnoozed = prefs.getBoolean("key_is_snoozed", false)
-        val snoozeUntilMillis = prefs.getLong("key_snooze_until_millis", 0L)
-        val snoozeCount = prefs.getInt("key_snooze_count", 0)
+        val ambientSound = prefs.getString("key_ambient_sound", "Off") ?: "Off"
+        val isAlarmTriggered = prefs.getBoolean("key_is_alarm_triggered", false)
         val isBedtimeRinging = prefs.getBoolean("key_is_bedtime_ringing", false)
 
         val elapsed = if (isActive && startMillis > 0L) {
@@ -124,10 +223,8 @@ class SleepSessionManager private constructor(private val appContext: Context) {
             targetWakeHour = wakeHour,
             targetWakeMinute = wakeMinute,
             alarmEnabled = alarmEnabled,
-            isAlarmRinging = isAlarmRinging,
-            isSnoozed = isSnoozed,
-            snoozeUntilMillis = snoozeUntilMillis,
-            snoozeCount = snoozeCount,
+            selectedAmbientSound = ambientSound,
+            isAlarmTriggered = isAlarmTriggered,
             isBedtimeRinging = isBedtimeRinging
         )
     }
@@ -139,10 +236,8 @@ class SleepSessionManager private constructor(private val appContext: Context) {
             putInt("key_wake_hour", state.targetWakeHour)
             putInt("key_wake_minute", state.targetWakeMinute)
             putBoolean("key_alarm_enabled", state.alarmEnabled)
-            putBoolean("key_is_alarm_ringing", state.isAlarmRinging)
-            putBoolean("key_is_snoozed", state.isSnoozed)
-            putLong("key_snooze_until_millis", state.snoozeUntilMillis)
-            putInt("key_snooze_count", state.snoozeCount)
+            putString("key_ambient_sound", state.selectedAmbientSound)
+            putBoolean("key_is_alarm_triggered", state.isAlarmTriggered)
             putBoolean("key_is_bedtime_ringing", state.isBedtimeRinging)
             apply()
         }
@@ -155,38 +250,22 @@ class SleepSessionManager private constructor(private val appContext: Context) {
                 val now = System.currentTimeMillis()
                 val current = _sessionState.value
                 val elapsed = ((now - current.sleepStartMillis) / 1000L).coerceAtLeast(0L)
-
-                // Check if snooze timer reached
-                var newlyRinging = current.isAlarmRinging
-                var stillSnoozed = current.isSnoozed
-                if (current.isSnoozed && current.snoozeUntilMillis in 1..now) {
-                    newlyRinging = true
-                    stillSnoozed = false
-                    withContext(Dispatchers.Main) {
-                        onAlarmFired(appContext)
-                    }
-                }
-
-                _sessionState.update {
-                    it.copy(
-                        elapsedSeconds = elapsed,
-                        isAlarmRinging = newlyRinging,
-                        isSnoozed = stillSnoozed
-                    )
-                }
+                _sessionState.update { it.copy(elapsedSeconds = elapsed) }
                 delay(1000L)
             }
         }
     }
 
     /**
-     * Starts sleep tracking session, schedules wake-up alarm, and starts persistent background service.
+     * Starts background sleep tracking ("Sleep Now"), launches persistent SleepTrackingService,
+     * and preserves ambient sound & exact wake-up alarm preferences.
      */
     fun startSleepSession(
         context: Context,
         wakeHour: Int,
         wakeMinute: Int,
         alarmEnabled: Boolean = true,
+        ambientSound: String = _sessionState.value.selectedAmbientSound,
         userId: Int? = null,
         userEmail: String? = null
     ) {
@@ -198,113 +277,182 @@ class SleepSessionManager private constructor(private val appContext: Context) {
             targetWakeHour = wakeHour,
             targetWakeMinute = wakeMinute,
             alarmEnabled = alarmEnabled,
-            isAlarmRinging = false,
-            isSnoozed = false,
-            snoozeUntilMillis = 0L,
-            snoozeCount = 0,
+            selectedAmbientSound = ambientSound,
+            isAlarmTriggered = false,
+            isBedtimeRinging = false,
             lastCompletedRecord = null
         )
 
-        val sessionManager = com.simats.vitalsync.data.local.SessionManager(context)
-        val resolvedId = userId ?: sessionManager.getUser()?.id?.takeIf { it > 0 }
-        val resolvedEmail = userEmail?.ifBlank { null } ?: sessionManager.getUserEmail()
+        val localSession = com.simats.vitalsync.data.local.SessionManager(context)
+        val resolvedId = userId ?: localSession.getUser()?.id?.takeIf { it > 0 }
+        val resolvedEmail = userEmail?.ifBlank { null } ?: localSession.getUserEmail()
 
-        // Store user credentials for background logging
         prefs.edit().apply {
             putInt("key_user_id", resolvedId ?: 0)
             putString("key_user_email", resolvedEmail ?: "")
             apply()
         }
 
+        _currentSessionAudioEvents.value = emptyList()
+        saveAudioEventsToPrefs("key_active_audio_events", emptyList())
+
         saveStateToPrefs(newState)
         _sessionState.value = newState
         startTicker()
 
-        // Schedule wake alarm if enabled
         if (alarmEnabled) {
-            val triggerMillis = computeNextWakeTimeMillis(wakeHour, wakeMinute)
+            val triggerMillis = computeNextWakeTimeMillis(wakeHour, wakeMinute, now)
             scheduleExactAlarm(context, triggerMillis, ACTION_WAKE_UP_ALARM, ALARM_REQ_CODE_WAKE)
-            Log.d(TAG, "Wake-up alarm scheduled for $wakeHour:$wakeMinute (in ${(triggerMillis - now)/1000/60} mins)")
         } else {
             cancelPendingAlarms(context)
         }
 
-        // Start Foreground Service for persistent notification
-        SleepTrackerService.start(context)
+        if (ambientSound != "Off") {
+            SleepAmbientSoundPlayer.play(ambientSound)
+        } else {
+            SleepAmbientSoundPlayer.stop()
+        }
+
+        SleepTrackingService.start(context)
+        Log.d(TAG, "Started sleep session at $now (alarmEnabled=$alarmEnabled, wake=$wakeHour:$wakeMinute, sound=$ambientSound)")
     }
 
     /**
-     * Early Wake ("Stop Sleep"): Stops tracking before alarm rings, cancels alarms, logs session.
+     * Completes sleep session on "Long press to wake up":
+     * stops SleepTrackingService, removes ongoing notification, stops sounds, saves session/duration.
      */
-    fun stopSleepEarly(context: Context, onComplete: ((SleepRecord) -> Unit)? = null) {
+    fun completeSleepSession(context: Context, onComplete: ((SleepRecord) -> Unit)? = null) {
         val current = _sessionState.value
-        if (!current.isActive) return
-
         cancelPendingAlarms(context)
+        SleepAmbientSoundPlayer.stop()
         SleepAlarmSoundPlayer.stop()
-        SleepTrackerService.stop(context)
+        SleepTrackingService.stop(context)
+        updateLiveAudioTelemetry(0, false)
+
+        if (!current.isActive) {
+            onComplete?.let { cb ->
+                current.lastCompletedRecord?.let { cb(it) }
+            }
+            return
+        }
 
         finalizeAndSaveSession(context, onComplete)
     }
 
     /**
-     * Alarm fired: starts alarm audio/vibration and triggers ringing state.
+     * Discards an active short sleep session without saving or logging it:
+     * stops SleepTrackingService, removes ongoing notification, deletes temporary clips, and resets state.
      */
-    fun onAlarmFired(context: Context) {
+    fun discardSleepSession(context: Context, onComplete: (() -> Unit)? = null) {
+        val activeStartMillis = _sessionState.value.sleepStartMillis
+        cancelPendingAlarms(context)
+        SleepAmbientSoundPlayer.stop()
+        SleepAlarmSoundPlayer.stop()
+        SleepTrackingService.stop(context)
+        timerJob?.cancel()
+        updateLiveAudioTelemetry(0, false)
+
+        SleepAudioMonitor.deleteSessionClips(context, activeStartMillis)
+        _currentSessionAudioEvents.value = emptyList()
+        saveAudioEventsToPrefs("key_active_audio_events", emptyList())
+
+        val resetState = SleepSessionState(
+            isActive = false,
+            sleepStartMillis = 0L,
+            elapsedSeconds = 0L,
+            targetWakeHour = _sessionState.value.targetWakeHour,
+            targetWakeMinute = _sessionState.value.targetWakeMinute,
+            alarmEnabled = _sessionState.value.alarmEnabled,
+            selectedAmbientSound = _sessionState.value.selectedAmbientSound,
+            isAlarmTriggered = false,
+            isBedtimeRinging = _sessionState.value.isBedtimeRinging,
+            lastCompletedRecord = null
+        )
+        saveStateToPrefs(resetState)
+        _sessionState.value = resetState
+
+        Log.d(TAG, "Discarded short sleep session without saving.")
+        onComplete?.invoke()
+    }
+
+    /**
+     * Triggered if optional alarm window wake time fires during active sleep.
+     */
+    fun onAlarmWindowTriggered(context: Context) {
         val current = _sessionState.value
         if (!current.isActive) return
 
-        val ringingState = current.copy(
-            isAlarmRinging = true,
-            isSnoozed = false,
-            snoozeUntilMillis = 0L
-        )
-        saveStateToPrefs(ringingState)
-        _sessionState.value = ringingState
+        val updated = current.copy(isAlarmTriggered = true)
+        saveStateToPrefs(updated)
+        _sessionState.value = updated
 
+        SleepAmbientSoundPlayer.stop()
         SleepAlarmSoundPlayer.play(context)
-        SleepTrackerService.showAlarmRingingNotification(context)
+        notifyScreenWoken()
+
+        val wakeIntent = Intent(context, SleepActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            putExtra(SleepActivity.EXTRA_FROM_SCREEN_ON, true)
+        }
+        try {
+            context.startActivity(wakeIntent)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not launch SleepActivity from alarm trigger: ${e.message}")
+        }
     }
 
-    /**
-     * Snooze (2 Minutes): silences current alarm, sets snooze timer, and reschedules in 2 minutes.
-     */
-    fun snoozeAlarm(context: Context) {
-        val current = _sessionState.value
-        if (!current.isActive) return
-
+    fun silenceWakeChime() {
         SleepAlarmSoundPlayer.stop()
-        val now = System.currentTimeMillis()
-        val snoozeUntil = now + SNOOZE_INTERVAL_MS
-        val newCount = current.snoozeCount + 1
-
-        val snoozedState = current.copy(
-            isAlarmRinging = false,
-            isSnoozed = true,
-            snoozeUntilMillis = snoozeUntil,
-            snoozeCount = newCount
-        )
-        saveStateToPrefs(snoozedState)
-        _sessionState.value = snoozedState
-
-        // Schedule next snooze alarm
-        scheduleExactAlarm(context, snoozeUntil, ACTION_SNOOZE_ALARM_FIRED, ALARM_REQ_CODE_SNOOZE)
-        SleepTrackerService.showSnoozedNotification(context, snoozeUntil)
-        Log.d(TAG, "Alarm snoozed for 2 minutes (Snooze #$newCount, will ring at $snoozeUntil)")
+        val current = _sessionState.value
+        if (current.isAlarmTriggered) {
+            val updated = current.copy(isAlarmTriggered = false)
+            saveStateToPrefs(updated)
+            _sessionState.value = updated
+        }
     }
 
-    /**
-     * Turn Off Alarm / Awake: Finalizes sleep session, cancels snooze, and saves sleep record.
-     */
-    fun turnOffAlarmAndLog(context: Context, onComplete: ((SleepRecord) -> Unit)? = null) {
+    fun updateWakeAlarmTime(
+        context: Context,
+        newWakeHour: Int,
+        newWakeMinute: Int,
+        newAlarmEnabled: Boolean
+    ) {
         val current = _sessionState.value
-        if (!current.isActive) return
-
         cancelPendingAlarms(context)
-        SleepAlarmSoundPlayer.stop()
-        SleepTrackerService.stop(context)
+        if (current.isAlarmTriggered) {
+            SleepAlarmSoundPlayer.stop()
+        }
 
-        finalizeAndSaveSession(context, onComplete)
+        if (current.isActive && newAlarmEnabled) {
+            val triggerMillis = computeNextWakeTimeMillis(newWakeHour, newWakeMinute)
+            scheduleExactAlarm(context, triggerMillis, ACTION_WAKE_UP_ALARM, ALARM_REQ_CODE_WAKE)
+        }
+
+        val updatedState = current.copy(
+            targetWakeHour = newWakeHour,
+            targetWakeMinute = newWakeMinute,
+            alarmEnabled = newAlarmEnabled,
+            isAlarmTriggered = false
+        )
+        saveStateToPrefs(updatedState)
+        _sessionState.value = updatedState
+    }
+
+    fun updateAmbientSound(soundName: String) {
+        val current = _sessionState.value
+        val updatedState = current.copy(selectedAmbientSound = soundName)
+        saveStateToPrefs(updatedState)
+        _sessionState.value = updatedState
+
+        if (current.isActive) {
+            if (soundName == "Off") {
+                SleepAmbientSoundPlayer.stop()
+            } else {
+                SleepAmbientSoundPlayer.play(soundName)
+            }
+        }
     }
 
     private fun finalizeAndSaveSession(context: Context, onComplete: ((SleepRecord) -> Unit)?) {
@@ -312,16 +460,24 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         val endMillis = System.currentTimeMillis()
         val startMillis = if (currentStart > 0L) currentStart else (endMillis - 60_000L)
 
-        // Duration in exact minutes (with minimum 1 minute guarantee for test/quick stops)
+        // Duration in minutes (minimum 1m guarantee so short sessions still log cleanly)
         val rawMinutes = ((endMillis - startMillis) / (1000 * 60)).toInt()
         val durationMinutes = if (rawMinutes <= 0) 1 else rawMinutes
 
-        val sdfTime = SimpleDateFormat("hh:mm a", Locale.US)
-        val sdfIso = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        val tz = TimeZone.getDefault()
+        val sdfTime = SimpleDateFormat("hh:mm a", Locale.US).apply { timeZone = tz }
+        val sdfIso = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply { timeZone = tz }
         val formattedBedtime = sdfTime.format(startMillis)
         val formattedWakeTime = sdfTime.format(endMillis)
         val startTimeIso = sdfIso.format(startMillis)
         val endTimeIso = sdfIso.format(endMillis)
+
+        // Persist recorded audio events from this sleep session for post-wake review
+        val sessionEvents = _currentSessionAudioEvents.value
+        _savedAudioEvents.value = sessionEvents
+        saveAudioEventsToPrefs("key_saved_audio_events", sessionEvents)
+        _currentSessionAudioEvents.value = emptyList()
+        saveAudioEventsToPrefs("key_active_audio_events", emptyList())
 
         val repository = FitnessRepository.getInstance(context)
         val todayStr = repository.getTodayDateString()
@@ -342,9 +498,9 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         repository.saveSleepRecord(completedRecord)
 
         // 2. Queue for remote sync and attempt sync
-        val sessionManager = com.simats.vitalsync.data.local.SessionManager(context)
-        val userId = prefs.getInt("key_user_id", 0).takeIf { it > 0 } ?: sessionManager.getUser()?.id?.takeIf { it > 0 }
-        val userEmail = prefs.getString("key_user_email", "")?.ifBlank { null } ?: sessionManager.getUserEmail()
+        val localSession = com.simats.vitalsync.data.local.SessionManager(context)
+        val userId = prefs.getInt("key_user_id", 0).takeIf { it > 0 } ?: localSession.getUser()?.id?.takeIf { it > 0 }
+        val userEmail = prefs.getString("key_user_email", "")?.ifBlank { null } ?: localSession.getUserEmail()
 
         val logRequest = LogSleepRequest(
             userId = userId,
@@ -362,7 +518,7 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         enqueuePendingSleepLog(logRequest)
         syncPendingSleepLogs(context)
 
-        // 3. Reset session state
+        // 3. Reset active session state while keeping preferences & lastCompletedRecord
         val resetState = SleepSessionState(
             isActive = false,
             sleepStartMillis = 0L,
@@ -370,10 +526,8 @@ class SleepSessionManager private constructor(private val appContext: Context) {
             targetWakeHour = _sessionState.value.targetWakeHour,
             targetWakeMinute = _sessionState.value.targetWakeMinute,
             alarmEnabled = _sessionState.value.alarmEnabled,
-            isAlarmRinging = false,
-            isSnoozed = false,
-            snoozeUntilMillis = 0L,
-            snoozeCount = 0,
+            selectedAmbientSound = _sessionState.value.selectedAmbientSound,
+            isAlarmTriggered = false,
             lastCompletedRecord = completedRecord
         )
         saveStateToPrefs(resetState)
@@ -384,13 +538,22 @@ class SleepSessionManager private constructor(private val appContext: Context) {
     }
 
     /**
-     * Resets sleep record for the specified date (clears locally and in MySQL database).
+     * Resets sleep record for the specified date (clears locally and in remote database).
      */
     fun resetSleepData(context: Context, dateStr: String, onComplete: (() -> Unit)? = null) {
-        // Cancel active tracking if running
+        val prevEvents = _savedAudioEvents.value
+        prevEvents.firstOrNull()?.sessionStartMillis?.let { SleepAudioMonitor.deleteSessionClips(context, it) }
+        SleepAudioMonitor.deleteSessionClips(context, _sessionState.value.sleepStartMillis)
+        _currentSessionAudioEvents.value = emptyList()
+        _savedAudioEvents.value = emptyList()
+        saveAudioEventsToPrefs("key_active_audio_events", emptyList())
+        saveAudioEventsToPrefs("key_saved_audio_events", emptyList())
+        updateLiveAudioTelemetry(0, false)
+
         cancelPendingAlarms(context)
+        SleepAmbientSoundPlayer.stop()
         SleepAlarmSoundPlayer.stop()
-        SleepTrackerService.stop(context)
+        SleepTrackingService.stop(context)
         timerJob?.cancel()
 
         val resetState = SleepSessionState(
@@ -400,25 +563,19 @@ class SleepSessionManager private constructor(private val appContext: Context) {
             targetWakeHour = _sessionState.value.targetWakeHour,
             targetWakeMinute = _sessionState.value.targetWakeMinute,
             alarmEnabled = _sessionState.value.alarmEnabled,
-            isAlarmRinging = false,
-            isSnoozed = false,
-            snoozeUntilMillis = 0L,
-            snoozeCount = 0,
+            selectedAmbientSound = _sessionState.value.selectedAmbientSound,
+            isAlarmTriggered = false,
             lastCompletedRecord = null
         )
         saveStateToPrefs(resetState)
         _sessionState.value = resetState
 
-        // 1. Clear locally
         FitnessRepository.getInstance(context).clearSleepRecord(dateStr)
-
-        // Clear from pending queue if present
         removePendingSleepLogsForDate(dateStr)
 
-        // 2. Reset remotely in MySQL
-        val sessionManager = com.simats.vitalsync.data.local.SessionManager(context)
-        val userId = prefs.getInt("key_user_id", 0).takeIf { it > 0 } ?: sessionManager.getUser()?.id?.takeIf { it > 0 }
-        val userEmail = prefs.getString("key_user_email", "")?.ifBlank { null } ?: sessionManager.getUserEmail()
+        val localSession = com.simats.vitalsync.data.local.SessionManager(context)
+        val userId = prefs.getInt("key_user_id", 0).takeIf { it > 0 } ?: localSession.getUser()?.id?.takeIf { it > 0 }
+        val userEmail = prefs.getString("key_user_email", "")?.ifBlank { null } ?: localSession.getUserEmail()
 
         scope.launch {
             try {
@@ -445,10 +602,6 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         onComplete?.invoke()
     }
 
-    /**
-     * Offline Sync Queue Management:
-     * Guarantees sleep sessions recorded while offline or on disparate host networks are never lost.
-     */
     @Synchronized
     fun getPendingSleepSyncQueue(): List<LogSleepRequest> {
         val raw = prefs.getString("key_pending_sleep_sync_list", "[]") ?: "[]"
@@ -509,11 +662,9 @@ class SleepSessionManager private constructor(private val appContext: Context) {
     @Synchronized
     fun enqueuePendingSleepLog(req: LogSleepRequest) {
         val current = getPendingSleepSyncQueue().toMutableList()
-        // Deduplicate by dateString
         current.removeAll { it.dateString == req.dateString }
         current.add(req)
         savePendingSleepSyncQueue(current)
-        Log.d(TAG, "Enqueued sleep log for ${req.dateString} to offline sync queue (Total: ${current.size})")
     }
 
     @Synchronized
@@ -521,33 +672,24 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         val current = getPendingSleepSyncQueue().toMutableList()
         if (current.removeAll { it.dateString == dateStr }) {
             savePendingSleepSyncQueue(current)
-            Log.d(TAG, "Removed pending sleep log for $dateStr from offline sync queue")
         }
     }
 
-    /**
-     * Flushes offline sleep queue to remote MySQL database whenever connection is available.
-     */
     fun syncPendingSleepLogs(context: Context) {
         scope.launch {
             val queue = getPendingSleepSyncQueue()
             if (queue.isEmpty()) return@launch
 
-            Log.d(TAG, "Attempting to sync ${queue.size} pending sleep logs to backend...")
             val remaining = mutableListOf<LogSleepRequest>()
             for (req in queue) {
                 try {
                     val resp = withContext(Dispatchers.IO) {
                         RetrofitClient.vitalsApiService.logSleep(req)
                     }
-                    if (resp.isSuccessful && resp.body()?.success == true) {
-                        Log.d(TAG, "Successfully synced pending sleep log for ${req.dateString}")
-                    } else {
-                        Log.w(TAG, "Server returned error for ${req.dateString}: code=${resp.code()}, retaining in queue")
+                    if (!resp.isSuccessful || resp.body()?.success != true) {
                         remaining.add(req)
                     }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Server unreachable while syncing sleep log for ${req.dateString}: ${e.message}")
+                } catch (_: Exception) {
                     remaining.add(req)
                 }
             }
@@ -555,9 +697,6 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         }
     }
 
-    /**
-     * Checks whether exact alarm scheduling is allowed on this device (Android 12+ / API 31+).
-     */
     fun canScheduleExactAlarms(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
@@ -567,33 +706,24 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         }
     }
 
-    /**
-     * Restores and reschedules pending alarms on device reboot (BOOT_COMPLETED)
-     * or application update (MY_PACKAGE_REPLACED).
-     */
     fun rescheduleAllActiveAlarms(context: Context) {
         val state = loadStateFromPrefs()
         _sessionState.value = state
-        Log.d(TAG, "rescheduleAllActiveAlarms: isActive=${state.isActive}, alarmEnabled=${state.alarmEnabled}, bedtimeEnabled=${isBedtimeReminderEnabled()}")
 
-        // 1. Reschedule live wake-up alarm if a sleep session was active when the device restarted
         if (state.isActive) {
             startTicker()
-            SleepTrackerService.start(context)
+            SleepTrackingService.start(context)
             if (state.alarmEnabled) {
                 val triggerMillis = computeNextWakeTimeMillis(state.targetWakeHour, state.targetWakeMinute)
                 scheduleExactAlarm(context, triggerMillis, ACTION_WAKE_UP_ALARM, ALARM_REQ_CODE_WAKE)
-                Log.d(TAG, "Restored active sleep session wake alarm for ${state.targetWakeHour}:${state.targetWakeMinute}")
             }
         }
 
-        // 2. Reschedule bedtime reminder if enabled
         if (isBedtimeReminderEnabled()) {
             val bedtimeHour = getBedtimeReminderHour()
             val bedtimeMinute = getBedtimeReminderMinute()
             val triggerMillis = computeNextBedtimeMillis(bedtimeHour, bedtimeMinute)
             scheduleExactAlarm(context, triggerMillis, ACTION_BEDTIME_REMINDER, ALARM_REQ_CODE_BEDTIME)
-            Log.d(TAG, "Restored bedtime reminder alarm for $bedtimeHour:$bedtimeMinute")
         }
     }
 
@@ -610,11 +740,10 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         )
 
         try {
-            // For wake-up and snooze alarms, use setAlarmClock which guarantees exact wakeup through Doze
-            if (action == ACTION_WAKE_UP_ALARM || action == ACTION_SNOOZE_ALARM_FIRED) {
-                val showIntent = Intent(context, com.simats.vitalsync.MainActivity::class.java).apply {
-                    this.action = ACTION_OPEN_SLEEP
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (action == ACTION_WAKE_UP_ALARM) {
+                val showIntent = Intent(context, SleepActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    putExtra(SleepActivity.EXTRA_FROM_SCREEN_ON, true)
                 }
                 val showPending = PendingIntent.getActivity(
                     context,
@@ -622,82 +751,46 @@ class SleepSessionManager private constructor(private val appContext: Context) {
                     showIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
-                val alarmClockInfo = AlarmManager.AlarmClockInfo(triggerMillis, showPending)
-                alarmManager.setAlarmClock(alarmClockInfo, pendingIntent)
-                Log.d(TAG, "Scheduled alarm via setAlarmClock for triggerMillis=$triggerMillis, action=$action")
+                alarmManager.setAlarmClock(AlarmManager.AlarmClockInfo(triggerMillis, showPending), pendingIntent)
                 return
             }
 
             if (canScheduleExactAlarms(context)) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
-                } else {
-                    alarmManager.setExact(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
-                }
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
             } else {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
-                } else {
-                    alarmManager.set(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
-                }
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
             }
-        } catch (e: SecurityException) {
-            Log.w(TAG, "SecurityException scheduling exact alarm, falling back: ${e.message}")
+        } catch (_: SecurityException) {
             try {
-                if (canScheduleExactAlarms(context)) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
-                    } else {
-                        alarmManager.setExact(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
-                    }
-                } else {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
-                    } else {
-                        alarmManager.set(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
-                    }
-                }
-            } catch (ex: Exception) {
-                Log.e(TAG, "Fatal failure scheduling alarm fallback: ${ex.message}", ex)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error scheduling alarm, falling back to setAndAllowWhileIdle: ${e.message}", e)
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
+            } catch (_: Exception) {}
+        } catch (_: Exception) {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
-                } else {
-                    alarmManager.set(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
-                }
-            } catch (ex: Exception) {
-                Log.e(TAG, "Fatal secondary fallback failure: ${ex.message}", ex)
-            }
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
+            } catch (_: Exception) {}
         }
     }
 
     fun cancelPendingAlarms(context: Context) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-
         val wakeIntent = Intent(context, SleepAlarmReceiver::class.java).apply { action = ACTION_WAKE_UP_ALARM }
-        val wakePending = PendingIntent.getBroadcast(context, ALARM_REQ_CODE_WAKE, wakeIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val wakePending = PendingIntent.getBroadcast(
+            context,
+            ALARM_REQ_CODE_WAKE,
+            wakeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         alarmManager.cancel(wakePending)
         wakePending.cancel()
-
-        val snoozeIntent = Intent(context, SleepAlarmReceiver::class.java).apply { action = ACTION_SNOOZE_ALARM_FIRED }
-        val snoozePending = PendingIntent.getBroadcast(context, ALARM_REQ_CODE_SNOOZE, snoozeIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        alarmManager.cancel(snoozePending)
-        snoozePending.cancel()
-
-        Log.d(TAG, "Cancelled all pending wake and snooze alarms.")
     }
 
     fun computeNextWakeTimeMillis(hour: Int, minute: Int, referenceMillis: Long = System.currentTimeMillis()): Long {
-        val calendar = Calendar.getInstance().apply {
+        val calendar = Calendar.getInstance(TimeZone.getDefault()).apply {
             timeInMillis = referenceMillis
             set(Calendar.HOUR_OF_DAY, hour)
             set(Calendar.MINUTE, minute)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
-            // If the time is already past or equal to reference time, advance to next day (overnight rollover)
             if (timeInMillis <= referenceMillis) {
                 add(Calendar.DAY_OF_YEAR, 1)
             }
@@ -705,72 +798,17 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         return calendar.timeInMillis
     }
 
-    /**
-     * Formats countdown until the next alarm trigger in Clock app style:
-     * e.g., "Ring in 19 hours 44 minutes", "Ring in 7 hours", "Ring in 45 minutes", or "Ring in less than 1 minute".
-     */
-    fun formatAlarmCountdown(hour: Int, minute: Int, nowMillis: Long = System.currentTimeMillis()): String {
-        val triggerMillis = computeNextWakeTimeMillis(hour, minute, nowMillis)
-        val diffMs = (triggerMillis - nowMillis).coerceAtLeast(0L)
-
-        val totalMinutes = (diffMs + 59_999L) / (1000 * 60)
+    fun formatAlarmCountdown(hour: Int, minute: Int, referenceMillis: Long = System.currentTimeMillis()): String {
+        val triggerMillis = computeNextWakeTimeMillis(hour, minute, referenceMillis)
+        val diffMs = (triggerMillis - referenceMillis).coerceAtLeast(0L)
+        val totalMinutes = ((diffMs + 59_999L) / 60_000L).toInt()
         val hours = totalMinutes / 60
-        val minutes = totalMinutes % 60
-
+        val mins = totalMinutes % 60
         return when {
-            hours > 0 && minutes > 0 -> "Ring in $hours hour${if (hours > 1) "s" else ""} $minutes minute${if (minutes > 1) "s" else ""}"
-            hours > 0 && minutes == 0L -> "Ring in $hours hour${if (hours > 1) "s" else ""}"
-            hours == 0L && minutes > 0L -> "Ring in $minutes minute${if (minutes > 1) "s" else ""}"
-            else -> "Ring in less than 1 minute"
-        }
-    }
-
-    /**
-     * Updates the wake-up alarm time and/or enabled state while a sleep session is actively running (or idle).
-     * Reschedules AlarmManager, updates persistent state, and notifies foreground service without interrupting
-     * the sleep timer or sleep start time.
-     */
-    fun updateWakeAlarm(
-        context: Context,
-        newWakeHour: Int,
-        newWakeMinute: Int,
-        newAlarmEnabled: Boolean = true
-    ) {
-        val current = _sessionState.value
-
-        // 1. Cancel previous pending alarm
-        cancelPendingAlarms(context)
-
-        // 2. Silence if currently ringing
-        if (current.isAlarmRinging) {
-            SleepAlarmSoundPlayer.stop()
-        }
-
-        // 3. Reschedule exact alarm if enabled
-        if (newAlarmEnabled) {
-            val triggerMillis = computeNextWakeTimeMillis(newWakeHour, newWakeMinute)
-            scheduleExactAlarm(context, triggerMillis, ACTION_WAKE_UP_ALARM, ALARM_REQ_CODE_WAKE)
-            Log.d(TAG, "Wake-up alarm rescheduled for $newWakeHour:$newWakeMinute (in ${(triggerMillis - System.currentTimeMillis())/1000/60} mins)")
-        } else {
-            Log.d(TAG, "Wake-up alarm disabled")
-        }
-
-        // 4. Update session state while preserving active sleep session and elapsed time
-        val updatedState = current.copy(
-            targetWakeHour = newWakeHour,
-            targetWakeMinute = newWakeMinute,
-            alarmEnabled = newAlarmEnabled,
-            isAlarmRinging = false,
-            isSnoozed = false,
-            snoozeUntilMillis = 0L
-        )
-
-        saveStateToPrefs(updatedState)
-        _sessionState.value = updatedState
-
-        // 5. Update foreground service notification if active
-        if (current.isActive) {
-            SleepTrackerService.start(context)
+            hours > 0 && mins > 0 -> "In ${hours}h ${mins}m"
+            hours > 0 -> "In ${hours}h"
+            mins > 0 -> "In ${mins}m"
+            else -> "In <1m"
         }
     }
 
@@ -794,17 +832,20 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         if (enabled) {
             val triggerMillis = computeNextBedtimeMillis(hour, minute)
             scheduleExactAlarm(context, triggerMillis, ACTION_BEDTIME_REMINDER, ALARM_REQ_CODE_BEDTIME)
-            Log.d(TAG, "Scheduled Bedtime Reminder for $hour:$minute (mode: $mode)")
         } else {
             cancelBedtimeAlarm(context)
-            Log.d(TAG, "Cancelled Bedtime Reminder.")
         }
     }
 
     fun cancelBedtimeAlarm(context: Context) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val intent = Intent(context, SleepAlarmReceiver::class.java).apply { action = ACTION_BEDTIME_REMINDER }
-        val pending = PendingIntent.getBroadcast(context, ALARM_REQ_CODE_BEDTIME, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val pending = PendingIntent.getBroadcast(
+            context,
+            ALARM_REQ_CODE_BEDTIME,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         alarmManager.cancel(pending)
         pending.cancel()
     }
@@ -828,13 +869,8 @@ class SleepSessionManager private constructor(private val appContext: Context) {
         val mode = getBedtimeReminderMode()
         val hour = getBedtimeReminderHour()
         val minute = getBedtimeReminderMinute()
-        val cal = Calendar.getInstance().apply {
-            set(Calendar.HOUR_OF_DAY, hour)
-            set(Calendar.MINUTE, minute)
-        }
-        val timeFmt = SimpleDateFormat("hh:mm a", Locale.US).format(cal.time)
+        val timeFmt = formatTime12Hour(hour, minute)
 
-        // Post notification
         NotificationReminderEngine.postNotification(
             context = context,
             notificationId = NotificationReminderEngine.NOTIF_ID_SLEEP,
@@ -848,27 +884,19 @@ class SleepSessionManager private constructor(private val appContext: Context) {
             prefs.edit().putBoolean("key_is_bedtime_ringing", true).apply()
         }
 
-        // Reschedule for next day if still enabled
         if (isBedtimeReminderEnabled()) {
             val nextTrigger = computeNextBedtimeMillis(hour, minute)
             scheduleExactAlarm(context, nextTrigger, ACTION_BEDTIME_REMINDER, ALARM_REQ_CODE_BEDTIME)
         }
     }
 
-    /**
-     * Silences any playing bedtime alarm chime, cancels bedtime reminder notification,
-     * and clears the isBedtimeRinging flag.
-     */
     fun stopBedtimeAlert(context: Context) {
         SleepAlarmSoundPlayer.stop()
         try {
             val notifManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
             notifManager?.cancel(NotificationReminderEngine.NOTIF_ID_SLEEP)
-        } catch (e: Exception) {
-            Log.e(TAG, "Error cancelling bedtime notification: ${e.message}")
-        }
+        } catch (_: Exception) {}
         _sessionState.update { it.copy(isBedtimeRinging = false) }
         prefs.edit().putBoolean("key_is_bedtime_ringing", false).apply()
-        Log.d(TAG, "Bedtime alert stopped and silenced.")
     }
 }
