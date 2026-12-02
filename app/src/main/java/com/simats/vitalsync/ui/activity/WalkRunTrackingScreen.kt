@@ -346,9 +346,13 @@ fun WalkRunTrackingScreen(
             isSearching = false
             return@LaunchedEffect
         }
-        delay(400)
+        delay(350)
         isSearching = true
-        searchResults = OsmRoutingService.searchPlaces(q)
+        searchResults = OsmRoutingService.searchPlaces(
+            query = q,
+            currentLat = telemetry.currentLatitude,
+            currentLon = telemetry.currentLongitude
+        )
         isSearching = false
     }
 
@@ -362,7 +366,13 @@ fun WalkRunTrackingScreen(
         val curLng = telemetry.currentLongitude ?: 80.2707
 
         coroutineScope.launch {
-            val result = OsmRoutingService.fetchCyclingRoute(curLat, curLng, targetLat, targetLng)
+            val result = OsmRoutingService.fetchRoute(
+                startLat = curLat,
+                startLng = curLng,
+                destLat = targetLat,
+                destLng = targetLng,
+                profile = "foot"
+            )
             targetRoutePoints.value = result.points
             routeEstimatedDistanceMeters.value = result.distanceMeters
 
@@ -501,6 +511,39 @@ fun WalkRunTrackingScreen(
                             )
                         }
                     }
+                },
+                fullscreenOverlayContent = {
+                    DestinationSearchPanel(
+                        query = searchQuery,
+                        onQueryChange = { searchQuery = it },
+                        results = searchResults,
+                        isSearching = isSearching,
+                        isDark = isDark,
+                        onSearchTriggered = {
+                            val q = searchQuery.trim()
+                            if (q.length >= 2) {
+                                isSearching = true
+                                coroutineScope.launch {
+                                    searchResults = OsmRoutingService.searchPlaces(
+                                        query = q,
+                                        currentLat = telemetry.currentLatitude,
+                                        currentLon = telemetry.currentLongitude
+                                    )
+                                    isSearching = false
+                                }
+                            }
+                        },
+                        onPlaceSelected = { place ->
+                            selectAndRouteToTarget(place.latitude, place.longitude)
+                        },
+                        onClear = {
+                            searchQuery = ""
+                            searchResults = emptyList()
+                        },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 56.dp, start = 12.dp, end = 12.dp)
+                    )
                 }
             )
         }
@@ -787,129 +830,36 @@ fun WalkRunTrackingScreen(
                         }
                     }
                 }
-                // Destination Search Bar
-                Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (isDark) Color(0xFF161B20) else Color(0xFFF1F5F9))
-                    .border(1.dp, if (isDark) Color(0xFF2A323D) else Color(0xFFCBD5E1), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp, vertical = 9.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = "Search Destination",
-                        tint = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B),
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    BasicTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        cursorBrush = SolidColor(VitalPrimaryMint),
-                        textStyle = androidx.compose.ui.text.TextStyle(
-                            fontSize = 13.sp,
-                            color = if (isDark) CarbonDarkTextPrimary else Color(0xFF1E293B)
-                        ),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = {
-                            if (searchResults.isNotEmpty()) {
-                                val top = searchResults.first()
-                                selectAndRouteToTarget(top.latitude, top.longitude)
-                            }
-                        }),
-                        decorationBox = { innerTextField ->
-                            if (searchQuery.isEmpty()) {
-                                Text(
-                                    text = "Search destination / place...",
-                                    fontSize = 13.sp,
-                                    color = if (isDark) CarbonDarkTextSecondary else Color(0xFF94A3B8)
+                // Destination Search Bar + Location-Biased Dropdown
+                DestinationSearchPanel(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    results = searchResults,
+                    isSearching = isSearching,
+                    isDark = isDark,
+                    onSearchTriggered = {
+                        val q = searchQuery.trim()
+                        if (q.length >= 2) {
+                            isSearching = true
+                            coroutineScope.launch {
+                                searchResults = OsmRoutingService.searchPlaces(
+                                    query = q,
+                                    currentLat = telemetry.currentLatitude,
+                                    currentLon = telemetry.currentLongitude
                                 )
-                            }
-                            innerTextField()
-                        }
-                    )
-                    if (isSearching) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                            color = VitalPrimaryMint
-                        )
-                    } else if (searchQuery.isNotEmpty()) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Clear",
-                            tint = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B),
-                            modifier = Modifier
-                                .size(16.dp)
-                                .clickable {
-                                    searchQuery = ""
-                                    searchResults = emptyList()
-                                }
-                        )
-                    }
-                }
-            }
-
-            // Search Results Dropdown
-            if (searchResults.isNotEmpty()) {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (isDark) Color(0xFF192026) else Color(0xFFFFFFFF)
-                    ),
-                    border = BorderStroke(1.dp, if (isDark) Color(0xFF2A323D) else Color(0xFFCBD5E1)),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
-                ) {
-                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                        searchResults.take(4).forEach { place ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        selectAndRouteToTarget(place.latitude, place.longitude)
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Place,
-                                    contentDescription = null,
-                                    tint = VitalPrimaryMint,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Column {
-                                    Text(
-                                        text = place.shortTitle,
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (isDark) CarbonDarkTextPrimary else Color(0xFF1E293B),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = place.displayName,
-                                        fontSize = 10.5.sp,
-                                        color = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                                isSearching = false
                             }
                         }
+                    },
+                    onPlaceSelected = { place ->
+                        selectAndRouteToTarget(place.latitude, place.longitude)
+                    },
+                    onClear = {
+                        searchQuery = ""
+                        searchResults = emptyList()
                     }
-                }
-            }
+                )
+                Spacer(modifier = Modifier.height(6.dp))
 
             // Target Active Row (Clear Target)
             if (telemetry.targetLatitude != null && telemetry.targetLongitude != null) {

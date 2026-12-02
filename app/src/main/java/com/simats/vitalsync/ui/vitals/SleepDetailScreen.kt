@@ -2680,9 +2680,8 @@ private fun SleepAudioEventsSection(
                                         maxLines = 1,
                                         softWrap = false
                                     )
-                                    val scoreLine = if (evt.debugScores.isNotBlank()) " · ${evt.debugScores}" else ""
                                     Text(
-                                        text = "Peak ${evt.peakDb}dB · Avg ${evt.avgDb}dB · ${evt.durationSeconds}s$scoreLine",
+                                        text = "Peak ${evt.peakDb}dB · Avg ${evt.avgDb}dB · ${evt.durationSeconds}s",
                                         fontSize = 11.sp,
                                         color = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B),
                                         maxLines = 1,

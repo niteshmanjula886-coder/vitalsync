@@ -268,7 +268,7 @@ class SleepTrackingService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
-        audioMonitor.stop()
+        audioMonitor.release()
         audioObserverJob?.cancel()
         unregisterScreenReceiver()
         stateObserverJob?.cancel()

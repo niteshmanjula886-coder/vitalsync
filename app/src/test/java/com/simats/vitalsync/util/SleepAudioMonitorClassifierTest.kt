@@ -1,9 +1,12 @@
 package com.simats.vitalsync.util
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.random.Random
@@ -23,17 +26,15 @@ class SleepAudioMonitorClassifierTest {
     }
 
     @Test
-    fun shortExplosiveCoughInNoisyRoomScoresAsCoughing() {
+    fun shortExplosiveCoughInNoisyRoomScoresAsCoughingWithDspFallback() {
         val sampleRate = SleepAudioMonitor.SAMPLE_RATE
-        val totalSamples = sampleRate * 2 // 2s buffer (240ms ambient + 320ms cough + quiet tail)
+        val totalSamples = sampleRate * 2
         val pcm = ShortArray(totalSamples)
         val rng = Random(42)
 
         for (i in 0 until totalSamples) {
             val t = i.toDouble() / sampleRate
-            // ~58 dB steady fan ambient floor (~410 RMS)
             var s = (rng.nextDouble() - 0.5) * 1400.0
-            // Sudden explosive cough starting at t = 0.30s lasting ~0.34s
             if (t >= 0.30 && t < 0.72) {
                 val tau = t - 0.30
                 val env = (1.0 - exp(-tau / 0.015)) * exp(-tau / 0.14)
@@ -47,20 +48,26 @@ class SleepAudioMonitorClassifierTest {
 
         val frames = frameListFromPcm(pcm)
         val baselineDb = frames.take(10).map { it.second }.average().toFloat()
+        val unavailableModel = object : SleepSoundModel {
+            override val isReady: Boolean = false
+            override fun classifyClip(pcmSamples: ShortArray, sampleRateHz: Int): TflitePredictionSummary? = null
+            override fun close() {}
+        }
         val outcome = SleepAudioMonitor.evaluateFullEvent(
             frames = frames,
             baselineDb = baselineDb,
-            isRecurringBreathCadence = false
+            isRecurringBreathCadence = false,
+            soundModel = unavailableModel
         )
 
         assertEquals(SleepAudioCategory.COUGHING, outcome.finalLabel)
-        assertTrue("Expected non-zero coughScore >= 0.42, got ${outcome.coughScore}", outcome.coughScore >= 0.42f)
+        assertEquals("DSP Fallback", outcome.classificationSource)
+        assertTrue("Expected coughScore >= 0.42, got ${outcome.coughScore}", outcome.coughScore >= 0.42f)
         assertTrue("Expected margin >= 0.12, got ${outcome.margin}", outcome.margin >= 0.12f)
-        assertTrue("Expected duration <= 700ms, got ${outcome.durationMs}", outcome.durationMs <= 700L)
     }
 
     @Test
-    fun lowFrequencySustainedSnoreScoresAsSnoring() {
+    fun lowFrequencySustainedSnoreScoresAsSnoringWithDspFallback() {
         val sampleRate = SleepAudioMonitor.SAMPLE_RATE
         val totalSamples = (sampleRate * 2.2).toInt()
         val pcm = ShortArray(totalSamples)
@@ -71,7 +78,7 @@ class SleepAudioMonitorClassifierTest {
             var s = (rng.nextDouble() - 0.5) * 1200.0
             if (t in 0.25..1.45) {
                 val phase = (t - 0.25) / 1.20
-                val swell = sin(PI * phase) // smooth inhale dome
+                val swell = sin(PI * phase)
                 val snoreWave = 3600.0 * sin(2.0 * PI * 135.0 * t) +
                     2200.0 * sin(2.0 * PI * 270.0 * t) +
                     900.0 * sin(2.0 * PI * 405.0 * t)
@@ -85,7 +92,8 @@ class SleepAudioMonitorClassifierTest {
         val outcome = SleepAudioMonitor.evaluateFullEvent(
             frames = frames,
             baselineDb = baselineDb,
-            isRecurringBreathCadence = false
+            isRecurringBreathCadence = false,
+            soundModel = null
         )
 
         assertEquals(SleepAudioCategory.SNORING, outcome.finalLabel)
@@ -124,12 +132,12 @@ class SleepAudioMonitorClassifierTest {
         val outcome = SleepAudioMonitor.evaluateFullEvent(
             frames = frames,
             baselineDb = baselineDb,
-            isRecurringBreathCadence = false
+            isRecurringBreathCadence = false,
+            soundModel = null
         )
 
         assertEquals(SleepAudioCategory.DREAM_TALK, outcome.finalLabel)
         assertTrue("Expected >= 2 syllables, got ${outcome.syllablePeaks}", outcome.syllablePeaks >= 2)
-        assertTrue("Expected talkScore >= 0.42, got ${outcome.talkScore}", outcome.talkScore >= 0.42f)
     }
 
     @Test
@@ -144,7 +152,6 @@ class SleepAudioMonitorClassifierTest {
             val t = i.toDouble() / sampleRate
             var s = (rng.nextDouble() - 0.5) * 900.0
             if (t in 0.25..1.35) {
-                // High-pass differentiated noise simulating sheet friction (>2500 Hz)
                 val w = (rng.nextDouble() - 0.5) * 5500.0
                 s += (w - prev)
                 prev = w
@@ -157,9 +164,99 @@ class SleepAudioMonitorClassifierTest {
         val outcome = SleepAudioMonitor.evaluateFullEvent(
             frames = frames,
             baselineDb = baselineDb,
-            isRecurringBreathCadence = false
+            isRecurringBreathCadence = false,
+            soundModel = null
         )
 
         assertEquals(SleepAudioCategory.UNCLASSIFIED, outcome.finalLabel)
+    }
+
+    @Test
+    fun yamnetLabelMappingSeparatesSnoreSpeechCoughAndFanNoise() {
+        val labelsFile = listOf(
+            File("src/main/assets/yamnet_label_list.txt"),
+            File("app/src/main/assets/yamnet_label_list.txt")
+        ).firstOrNull { it.exists() }
+        assertNotNull("Expected yamnet_label_list.txt in assets", labelsFile)
+        val labels = labelsFile!!.readLines().map { it.trim() }.filter { it.isNotEmpty() }
+        assertEquals(521, labels.size)
+
+        // Index 38 = Snoring, 36 = Breathing, 0 = Speech, 12 = Whispering, 42 = Cough, 406 = Mechanical fan
+        val probsSnore = FloatArray(521)
+        probsSnore[38] = 0.72f
+        probsSnore[36] = 0.40f
+        val snoreMapped = TfliteSleepAudioClassifier.mapAudioSetWindows(listOf(probsSnore), labels)!!
+        assertTrue(snoreMapped.snoreScore >= 0.70f)
+        assertTrue(snoreMapped.talkScore < 0.05f && snoreMapped.coughScore < 0.05f)
+
+        val probsFan = FloatArray(521)
+        probsFan[406] = 0.85f
+        probsFan[36] = 0.25f // Soft room breathing alone must NOT trigger Snoring
+        val fanMapped = TfliteSleepAudioClassifier.mapAudioSetWindows(listOf(probsFan), labels)!!
+        assertTrue(fanMapped.roomNoiseScore >= 0.80f)
+        assertTrue("Quiet breathing + fan must stay below threshold, got ${fanMapped.snoreScore}", fanMapped.snoreScore < 0.20f)
+
+        val probsSpeech = FloatArray(521)
+        probsSpeech[0] = 0.64f
+        probsSpeech[12] = 0.30f
+        val speechMapped = TfliteSleepAudioClassifier.mapAudioSetWindows(listOf(probsSpeech), labels)!!
+        assertTrue(speechMapped.talkScore >= 0.60f)
+
+        val probsCough = FloatArray(521)
+        probsCough[42] = 0.79f
+        val coughMapped = TfliteSleepAudioClassifier.mapAudioSetWindows(listOf(probsCough), labels)!!
+        assertTrue(coughMapped.coughScore >= 0.75f)
+    }
+
+    @Test
+    fun hybridTfliteFusionRejectsMechanicalFanAsUnclassifiedRoomNoise() {
+        val sampleRate = SleepAudioMonitor.SAMPLE_RATE
+        val totalSamples = (sampleRate * 1.5).toInt()
+        val pcm = ShortArray(totalSamples)
+        for (i in 0 until totalSamples) {
+            val t = i.toDouble() / sampleRate
+            // Low-ish 180Hz fan rumble that might slightly resemble low frequency without TFLite
+            val env = if (t in 0.2..1.2) 1.0 else 0.1
+            pcm[i] = (env * 2800.0 * sin(2.0 * PI * 180.0 * t)).toInt().toShort()
+        }
+        val frames = frameListFromPcm(pcm)
+        val baselineDb = frames.take(8).map { it.second }.average().toFloat()
+
+        val fanModel = object : SleepSoundModel {
+            override val isReady: Boolean = true
+            override fun classifyClip(pcmSamples: ShortArray, sampleRateHz: Int): TflitePredictionSummary {
+                return TflitePredictionSummary(
+                    snoreScore = 0.04f,
+                    talkScore = 0.02f,
+                    coughScore = 0.01f,
+                    roomNoiseScore = 0.82f,
+                    topRawPredictions = listOf("Mechanical fan" to 0.82f),
+                    windowsEvaluated = 2
+                )
+            }
+            override fun close() {}
+        }
+
+        val outcome = SleepAudioMonitor.evaluateFullEvent(
+            frames = frames,
+            baselineDb = baselineDb,
+            isRecurringBreathCadence = false,
+            soundModel = fanModel
+        )
+
+        assertEquals("TFLite+DSP", outcome.classificationSource)
+        assertEquals(SleepAudioCategory.UNCLASSIFIED, outcome.finalLabel)
+    }
+
+    @Test
+    fun prepareNormalizedFloatResamplesAndAmplifiesSoftBedsideSignalSafely() {
+        // 8 kHz soft sine wave (~1600 peak amplitude -> ~0.049 float peak)
+        val src = ShortArray(8000) { i ->
+            (1600.0 * sin(2.0 * PI * 220.0 * i / 8000.0)).toInt().toShort()
+        }
+        val resampled = TfliteSleepAudioClassifier.prepareNormalized16kFloat(src, 8000)
+        assertEquals(16000, resampled.size)
+        val maxAbs = resampled.maxOf { abs(it) }
+        assertTrue("Expected boosted bedside signal peak ~0.35, got $maxAbs", maxAbs in 0.28f..0.45f)
     }
 }

@@ -299,9 +299,13 @@ fun CyclingTrackingScreen(
             isSearching = false
             return@LaunchedEffect
         }
-        delay(400)
+        delay(350)
         isSearching = true
-        val places = OsmRoutingService.searchPlaces(q)
+        val places = OsmRoutingService.searchPlaces(
+            query = q,
+            currentLat = telemetry.currentLatitude,
+            currentLon = telemetry.currentLongitude
+        )
         searchResults = places
         isSearching = false
     }
@@ -624,7 +628,40 @@ fun CyclingTrackingScreen(
                             } catch (_: Exception) {}
                         }
                     },
-                    onMapViewReady = { mv -> mapViewRef = mv }
+                    onMapViewReady = { mv -> mapViewRef = mv },
+                    fullscreenOverlayContent = {
+                        DestinationSearchPanel(
+                            query = searchQuery,
+                            onQueryChange = { searchQuery = it },
+                            results = searchResults,
+                            isSearching = isSearching,
+                            isDark = isDark,
+                            onSearchTriggered = {
+                                val q = searchQuery.trim()
+                                if (q.length >= 2) {
+                                    isSearching = true
+                                    coroutineScope.launch {
+                                        searchResults = OsmRoutingService.searchPlaces(
+                                            query = q,
+                                            currentLat = telemetry.currentLatitude,
+                                            currentLon = telemetry.currentLongitude
+                                        )
+                                        isSearching = false
+                                    }
+                                }
+                            },
+                            onPlaceSelected = { place ->
+                                selectAndRouteToTarget(place.latitude, place.longitude)
+                            },
+                            onClear = {
+                                searchQuery = ""
+                                searchResults = emptyList()
+                            },
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 56.dp, start = 12.dp, end = 12.dp)
+                        )
+                    }
                 )
             }
         } else {
@@ -972,7 +1009,11 @@ fun CyclingTrackingScreen(
                                     if (q.length >= 2) {
                                         isSearching = true
                                         coroutineScope.launch {
-                                            searchResults = OsmRoutingService.searchPlaces(q)
+                                            searchResults = OsmRoutingService.searchPlaces(
+                                                query = q,
+                                                currentLat = telemetry.currentLatitude,
+                                                currentLon = telemetry.currentLongitude
+                                            )
                                             isSearching = false
                                         }
                                     }
@@ -1048,7 +1089,7 @@ fun CyclingTrackingScreen(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
-                                                    text = place.displayName,
+                                                    text = place.areaSubtitle.ifBlank { place.displayName },
                                                     fontSize = 10.sp,
                                                     color = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B),
                                                     maxLines = 1,

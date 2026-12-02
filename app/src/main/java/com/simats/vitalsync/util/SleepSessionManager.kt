@@ -209,7 +209,7 @@ class SleepSessionManager private constructor(private val appContext: Context) {
                         sessionStartMillis = obj.optLong("session_start_millis", 0L),
                         timestampMillis = obj.optLong("timestamp_millis", 0L),
                         formattedTime = obj.optString("formatted_time", ""),
-                        category = obj.optString("category", SleepAudioCategory.DREAM_TALK),
+                        category = obj.optString("category", SleepAudioCategory.UNCLASSIFIED),
                         peakDb = obj.optInt("peak_db", 0),
                         avgDb = obj.optInt("avg_db", 0),
                         durationSeconds = obj.optInt("duration_seconds", 1),

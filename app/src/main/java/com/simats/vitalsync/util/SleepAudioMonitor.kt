@@ -58,12 +58,15 @@ data class SleepAudioEvent(
 
 internal data class ClassificationOutcome(
     val finalLabel: String,
+    val classificationSource: String, // "TFLite+DSP" or "DSP Fallback"
     val confidence: Float,
     val runnerUpScore: Float,
     val margin: Float,
     val coughScore: Float,
     val snoreScore: Float,
     val talkScore: Float,
+    val tfliteRoomNoiseScore: Float,
+    val tfliteTopPredictions: String,
     val durationMs: Long,
     val peakDb: Float,
     val avgDb: Float,
@@ -80,13 +83,22 @@ internal data class ClassificationOutcome(
 )
 
 /**
- * Battery-conscious offline microphone analyzer for Sleep Tracker.
- * Reads live 16 kHz mono 16-bit PCM in 20ms frames with per-frame DC removal, tracks an
- * adaptive rolling ambient room floor (supporting ~30 dB quiet rooms up to ~62 dB fan rooms),
- * trims active sound burst boundaries, computes 512-point FFT band energy ratios and ZCR,
- * enforces acoustic mutual-exclusion + winner margin rules, and logs detailed per-event telemetry.
+ * Two-stage offline Sleep Tracker audio analyzer:
+ * - Stage 1 (DSP Gatekeeper): Monitors live dB over 20ms PCM frames, tracks rolling ambient
+ *   room noise floor, and captures ~1–3.5s active sound bursts without running ML on silence.
+ * - Stage 2 (On-device TFLite Classifier): Runs offline YAMNet TFLite inference on captured
+ *   bursts to classify Snoring, Dream Talk, Coughing, or Unclassified / Room Noise, with
+ *   graceful fallback to Stage 1 DSP features if the model asset is unavailable.
  */
-class SleepAudioMonitor(private val appContext: Context) {
+class SleepAudioMonitor internal constructor(
+    private val appContext: Context,
+    private val soundModel: SleepSoundModel
+) {
+
+    constructor(appContext: Context) : this(
+        appContext = appContext,
+        soundModel = TfliteSleepAudioClassifier(appContext)
+    )
 
     companion object {
         private const val TAG = "SleepAudioMonitor"
@@ -94,14 +106,16 @@ class SleepAudioMonitor(private val appContext: Context) {
         internal const val FRAME_SAMPLES = 320 // 20ms frames for <90ms attack precision
         internal const val FRAME_MS = 20L
         private const val PRE_BUFFER_FRAMES = 12 // 240ms RAM pre-roll to capture true onset
-        private const val MAX_CAPTURE_MS = 3500L // Covers 500-3500ms Dream Talk and long snores
+        private const val MAX_CAPTURE_MS = 3500L // Covers ~1-3.5s active capture windows
         private const val QUIET_END_HOLD_MS = 320L // Close active burst quickly after dropping near baseline
         private const val MIN_ACTIVE_MS = 120L
         private const val EVENT_COOLDOWN_MS = 1600L
         private const val MAX_EVENTS_PER_SESSION = 40
         private const val MAX_UNCLASSIFIED_PER_SESSION = 10
-        internal const val MIN_CLASSIFICATION_CONFIDENCE = 0.42f
-        internal const val MIN_WINNER_MARGIN = 0.12f
+        internal const val MIN_TFLITE_CONFIDENCE = 0.38f
+        internal const val MIN_TFLITE_MARGIN = 0.08f
+        internal const val MIN_DSP_CONFIDENCE = 0.42f
+        internal const val MIN_DSP_MARGIN = 0.12f
         internal const val TRIGGER_DELTA_DB = 8.0f
         internal const val ACTIVE_FLOOR_DELTA_DB = 4.0f
         private const val WARMUP_FRAMES = 15 // ~300ms initial room baseline calibration
@@ -126,9 +140,6 @@ class SleepAudioMonitor(private val appContext: Context) {
             }
         }
 
-        /**
-         * Converts a live PCM frame (with DC bias stripped) to scaled acoustic dB SPL [26..99].
-         */
         internal fun computeFrameDb(samples: ShortArray, count: Int = samples.size): Float {
             if (count <= 0) return 28f
             var mean = 0.0
@@ -151,23 +162,27 @@ class SleepAudioMonitor(private val appContext: Context) {
         }
 
         /**
-         * Evaluates a completed captured event over its active sound boundaries (trimming silent
-         * pre-roll and trailing ambient tail) and enforces acoustic separation + margin gating.
+         * Evaluates a Stage 1 gated event using Stage 2 TFLite predictions (when available) fused
+         * with Stage 1 DSP metrics, or falls back cleanly to Stage 1 DSP alone if TFLite is absent.
          */
         internal fun evaluateFullEvent(
             frames: List<Pair<ShortArray, Float>>,
             baselineDb: Float,
-            isRecurringBreathCadence: Boolean
+            isRecurringBreathCadence: Boolean,
+            soundModel: SleepSoundModel? = null
         ): ClassificationOutcome {
             if (frames.isEmpty()) {
                 return ClassificationOutcome(
                     finalLabel = SleepAudioCategory.UNCLASSIFIED,
+                    classificationSource = if (soundModel?.isReady == true) "TFLite+DSP" else "DSP Fallback",
                     confidence = 0f,
                     runnerUpScore = 0f,
                     margin = 0f,
                     coughScore = 0f,
                     snoreScore = 0f,
                     talkScore = 0f,
+                    tfliteRoomNoiseScore = 0f,
+                    tfliteTopPredictions = "none",
                     durationMs = 0L,
                     peakDb = baselineDb,
                     avgDb = baselineDb,
@@ -197,12 +212,15 @@ class SleepAudioMonitor(private val appContext: Context) {
             if (firstActiveIdx == -1 || lastActiveIdx < firstActiveIdx) {
                 return ClassificationOutcome(
                     finalLabel = SleepAudioCategory.UNCLASSIFIED,
+                    classificationSource = if (soundModel?.isReady == true) "TFLite+DSP" else "DSP Fallback",
                     confidence = 0f,
                     runnerUpScore = 0f,
                     margin = 0f,
                     coughScore = 0f,
                     snoreScore = 0f,
                     talkScore = 0f,
+                    tfliteRoomNoiseScore = 0f,
+                    tfliteTopPredictions = "none",
                     durationMs = 0L,
                     peakDb = rawPeakDb,
                     avgDb = baselineDb,
@@ -219,7 +237,6 @@ class SleepAudioMonitor(private val appContext: Context) {
                 )
             }
 
-            // Walk back to the onset rise above baseline + 3 dB to measure true attack speed
             var trueOnsetIdx = firstActiveIdx
             while (trueOnsetIdx > 0 && frames[trueOnsetIdx - 1].second >= onsetThresholdDb) {
                 trueOnsetIdx--
@@ -243,7 +260,6 @@ class SleepAudioMonitor(private val appContext: Context) {
             val peakDeltaDb = (peakDb - baselineDb).coerceAtLeast(0f)
             val attackMs = ((peakIdx + 1) * FRAME_MS).coerceAtLeast(FRAME_MS)
 
-            // Post-peak decay (~240ms after peak)
             val postPeakFrameCount = activeFrames.size - 1 - peakIdx
             val decayCheckIdx = min(activeFrames.size - 1, peakIdx + 12)
             val dbDropAfterPeak = if (postPeakFrameCount >= 2) {
@@ -252,16 +268,18 @@ class SleepAudioMonitor(private val appContext: Context) {
                 peakDeltaDb
             }
 
-            // Flatten active PCM samples and strip DC offset
             val totalSamples = activeFrames.sumOf { it.first.size }.coerceAtLeast(1)
+            val activeSamplesShort = ShortArray(totalSamples)
             val activeSamples = DoubleArray(totalSamples)
             var writeIdx = 0
             var dcSum = 0.0
             for ((fSamples, _) in activeFrames) {
                 for (s in fSamples) {
+                    activeSamplesShort[writeIdx] = s
                     val d = s.toDouble()
-                    activeSamples[writeIdx++] = d
+                    activeSamples[writeIdx] = d
                     dcSum += d
+                    writeIdx++
                 }
             }
             val dcMean = dcSum / totalSamples
@@ -287,18 +305,12 @@ class SleepAudioMonitor(private val appContext: Context) {
             val crestFactor = (peakAbs / rms).toFloat()
             val zeroCrossingRate = (zeroCrossings.toFloat() / totalSamples.toFloat())
 
-            // Exact 512-point Hann-windowed FFT spectral ratios (31.25 Hz/bin at 16 kHz)
-            // bins 3..14   -> ~94–438 Hz (~80–450 Hz low snore/rumble band; excludes <80 Hz AC/fan hum)
-            // bins 15..80  -> ~469–2500 Hz (~500–2500 Hz speech formant mid band)
-            // bins 81..255 -> > 2500 Hz (air turbulence / cough burst / rustling high band)
-            // bins 10..80  -> ~312–2500 Hz (full vocal energy band for Dream Talk)
             val spectral = computeSpectralBandRatios(activeSamples)
             val lowBandRatio = spectral.lowBandRatio
             val midBandRatio = spectral.midBandRatio
             val highBandRatio = spectral.highBandRatio
             val vocalBandRatio = spectral.vocalBandRatio
 
-            // Smoothed 20ms dB envelope (3-tap [0.25, 0.5, 0.25]) for dip-validated syllable detection
             val nEnv = activeFrames.size
             val envDb = FloatArray(nEnv) { i ->
                 when {
@@ -314,7 +326,6 @@ class SleepAudioMonitor(private val appContext: Context) {
                 minPeakGapFrames = 5
             )
 
-            // Envelope periodicity across active frames for repeating snore breath cadence
             var envelopePeriodicity = 0f
             if (nEnv >= 18) {
                 val meanDb = envDb.average().toFloat()
@@ -337,11 +348,7 @@ class SleepAudioMonitor(private val appContext: Context) {
                 }
             }
 
-            // =========================================================================
-            // CONTINUOUS SCORING + MUTUAL EXCLUSION PENALTIES
-            // =========================================================================
-
-            // 1) COUGHING: Short explosive transient (~150-700ms), fast onset (<90ms), strong broadband/high burst
+            // Stage 1 DSP scores
             val coughDurScore = when {
                 durationMs in 140L..650L -> 1.0f
                 durationMs in 120L..139L || durationMs in 651L..720L -> 0.80f
@@ -362,12 +369,11 @@ class SleepAudioMonitor(private val appContext: Context) {
                 durationMs <= 1000L -> 0.38f
                 else -> 0.12f
             }
-            var coughScore = (0.34f * coughDurScore +
+            var dspCoughScore = (0.34f * coughDurScore +
                 0.28f * coughAttackScore +
                 0.20f * coughDeltaScore +
                 0.18f * coughBroadbandAndImpulse) * coughDurGate
 
-            // 2) SNORING: Longer/repeating low-frequency energy (~80-450 Hz) with lower ZCR & smooth envelope
             val snoreDurScore = when {
                 durationMs >= 720L -> 1.0f
                 durationMs >= 650L -> 0.85f
@@ -380,12 +386,11 @@ class SleepAudioMonitor(private val appContext: Context) {
                 0.40f * normRange(0.15f - zeroCrossingRate, 0f, 0.11f)
             val snoreLowDomGate = normRange(lowBandRatio, 0.16f, 0.44f)
             val snoreCadenceScore = max(envelopePeriodicity, if (isRecurringBreathCadence) 0.85f else 0.25f)
-            var snoreScore = (0.38f * snoreLowDomScore +
+            var dspSnoreScore = (0.38f * snoreLowDomScore +
                 0.28f * snoreDurScore +
                 0.20f * snoreSmoothScore +
                 0.14f * snoreCadenceScore) * (0.20f + 0.80f * snoreLowDomGate)
 
-            // 3) DREAM TALK: Mid-frequency vocal energy (~300-2500 Hz) + multiple syllable peaks + speech ZCR
             val talkMidDomScore = 0.55f * normRange(vocalBandRatio, 0.34f, 0.78f) +
                 0.45f * normRange(midBandRatio, 0.20f, 0.62f)
             val talkSyllableScore = when {
@@ -403,68 +408,91 @@ class SleepAudioMonitor(private val appContext: Context) {
             } else {
                 normRange(0.32f - abs(zeroCrossingRate - 0.15f), 0f, 0.22f)
             }
-            var talkScore = 0.34f * talkMidDomScore +
+            var dspTalkScore = 0.34f * talkMidDomScore +
                 0.34f * talkSyllableScore +
                 0.18f * talkDurScore +
                 0.14f * talkZcrScore
 
-            // Mutual Exclusion Rules
-            val isSharpShortTransient = durationMs <= 700L &&
-                attackMs < 90L &&
-                peakDeltaDb >= 9.0f &&
-                syllablePeaks <= 1
-            if (isSharpShortTransient) {
-                // Short sharp transient impulse -> strongly favor Coughing, suppress Snoring & Dream Talk
-                snoreScore *= 0.25f
-                talkScore *= 0.25f
+            if (durationMs <= 700L && attackMs < 90L && peakDeltaDb >= 9.0f && syllablePeaks <= 1) {
+                dspSnoreScore *= 0.25f
+                dspTalkScore *= 0.25f
             }
-
-            val isLowFreqRumble = durationMs >= 650L &&
-                lowBandRatio >= 0.42f &&
-                lowBandRatio > midBandRatio &&
-                syllablePeaks <= 2
-            if (isLowFreqRumble) {
-                // Dominant low-frequency snore rumble without multi-syllable speech cadence -> penalize Dream Talk
-                talkScore *= 0.30f
+            if (durationMs >= 650L && lowBandRatio >= 0.42f && lowBandRatio > midBandRatio && syllablePeaks <= 2) {
+                dspTalkScore *= 0.30f
             }
-
-            val isMultiSyllableSpeech = durationMs in 500L..3500L &&
-                syllablePeaks >= 2 &&
-                vocalBandRatio >= 0.42f &&
-                midBandRatio >= 0.22f &&
-                zeroCrossingRate in 0.045f..0.28f
-            if (isMultiSyllableSpeech) {
-                // Modulated multi-syllable vocalization -> not a single cough burst or pure low snore
-                coughScore *= 0.28f
+            if (durationMs in 500L..3500L && syllablePeaks >= 2 && vocalBandRatio >= 0.42f && midBandRatio >= 0.22f && zeroCrossingRate in 0.045f..0.28f) {
+                dspCoughScore *= 0.28f
                 if (midBandRatio >= lowBandRatio || syllablePeaks >= 3) {
-                    snoreScore *= 0.38f
+                    dspSnoreScore *= 0.38f
                 }
             }
-
-            // Extra boundary guards against non-speech flat tones, high-frequency rustle, or off-band rumble
             if (syllablePeaks < 2) {
-                talkScore = min(talkScore * 0.42f, 0.26f)
+                dspTalkScore = min(dspTalkScore * 0.42f, 0.26f)
             }
             if (lowBandRatio < midBandRatio) {
-                snoreScore *= 0.62f
+                dspSnoreScore *= 0.62f
             }
             if (highBandRatio > 0.50f && durationMs > 700L) {
-                // Sustained high-frequency rustling / static hiss -> falls below confidence into Unclassified
-                snoreScore *= 0.35f
-                talkScore *= 0.35f
+                dspSnoreScore *= 0.35f
+                dspTalkScore *= 0.35f
             }
             if (zeroCrossingRate > 0.24f) {
-                snoreScore *= 0.45f
+                dspSnoreScore *= 0.45f
             }
 
-            coughScore = coughScore.coerceIn(0f, 1f)
-            snoreScore = snoreScore.coerceIn(0f, 1f)
-            talkScore = talkScore.coerceIn(0f, 1f)
+            dspCoughScore = dspCoughScore.coerceIn(0f, 1f)
+            dspSnoreScore = dspSnoreScore.coerceIn(0f, 1f)
+            dspTalkScore = dspTalkScore.coerceIn(0f, 1f)
+
+            // Stage 2: Offline TFLite Inference (YAMNet) on captured clip (if model loaded cleanly)
+            val tfliteSummary = if (soundModel?.isReady == true) {
+                // Feed captured PCM (trimmed active burst or full capture up to 3.5s) to YAMNet
+                soundModel.classifyClip(activeSamplesShort, SAMPLE_RATE)
+            } else {
+                null
+            }
+
+            val finalCoughScore: Float
+            val finalSnoreScore: Float
+            val finalTalkScore: Float
+            val sourceTag: String
+            val minConfidence: Float
+            val minMargin: Float
+
+            if (tfliteSummary != null) {
+                sourceTag = "TFLite+DSP"
+                minConfidence = MIN_TFLITE_CONFIDENCE
+                minMargin = MIN_TFLITE_MARGIN
+
+                // Primary TFLite semantic probability (78%) anchored with Stage 1 physics (22%)
+                var fusedCough = (0.78f * tfliteSummary.coughScore + 0.22f * dspCoughScore).coerceIn(0f, 1f)
+                var fusedSnore = (0.78f * tfliteSummary.snoreScore + 0.22f * dspSnoreScore).coerceIn(0f, 1f)
+                var fusedTalk = (0.78f * tfliteSummary.talkScore + 0.22f * dspTalkScore).coerceIn(0f, 1f)
+
+                // Guard against long rustle/ambient room noise sneaking past weak DSP if YAMNet predicts room noise
+                val bestTfliteSleep = max(tfliteSummary.coughScore, max(tfliteSummary.snoreScore, tfliteSummary.talkScore))
+                if (tfliteSummary.roomNoiseScore >= 0.45f && bestTfliteSleep < 0.25f) {
+                    fusedCough *= 0.55f
+                    fusedSnore *= 0.55f
+                    fusedTalk *= 0.55f
+                }
+
+                finalCoughScore = fusedCough.coerceIn(0f, 1f)
+                finalSnoreScore = fusedSnore.coerceIn(0f, 1f)
+                finalTalkScore = fusedTalk.coerceIn(0f, 1f)
+            } else {
+                sourceTag = "DSP Fallback"
+                minConfidence = MIN_DSP_CONFIDENCE
+                minMargin = MIN_DSP_MARGIN
+                finalCoughScore = dspCoughScore
+                finalSnoreScore = dspSnoreScore
+                finalTalkScore = dspTalkScore
+            }
 
             val ranked = listOf(
-                SleepAudioCategory.COUGHING to coughScore,
-                SleepAudioCategory.SNORING to snoreScore,
-                SleepAudioCategory.DREAM_TALK to talkScore
+                SleepAudioCategory.COUGHING to finalCoughScore,
+                SleepAudioCategory.SNORING to finalSnoreScore,
+                SleepAudioCategory.DREAM_TALK to finalTalkScore
             ).sortedByDescending { it.second }
 
             val winnerLabel = ranked[0].first
@@ -473,8 +501,8 @@ class SleepAudioMonitor(private val appContext: Context) {
             val margin = (winnerScore - runnerUpScore).coerceAtLeast(0f)
 
             val finalLabel = if (
-                winnerScore >= MIN_CLASSIFICATION_CONFIDENCE &&
-                margin >= MIN_WINNER_MARGIN &&
+                winnerScore >= minConfidence &&
+                margin >= minMargin &&
                 peakDeltaDb >= TRIGGER_DELTA_DB
             ) {
                 winnerLabel
@@ -482,14 +510,21 @@ class SleepAudioMonitor(private val appContext: Context) {
                 SleepAudioCategory.UNCLASSIFIED
             }
 
+            val topPredStr = tfliteSummary?.topRawPredictions?.joinToString(", ") { (lbl, sc) ->
+                "$lbl:${fmt2(sc)}"
+            } ?: "unavailable"
+
             return ClassificationOutcome(
                 finalLabel = finalLabel,
+                classificationSource = sourceTag,
                 confidence = winnerScore,
                 runnerUpScore = runnerUpScore,
                 margin = margin,
-                coughScore = coughScore,
-                snoreScore = snoreScore,
-                talkScore = talkScore,
+                coughScore = finalCoughScore,
+                snoreScore = finalSnoreScore,
+                talkScore = finalTalkScore,
+                tfliteRoomNoiseScore = tfliteSummary?.roomNoiseScore ?: 0f,
+                tfliteTopPredictions = topPredStr,
                 durationMs = durationMs,
                 peakDb = peakDb,
                 avgDb = avgDb,
@@ -554,10 +589,10 @@ class SleepAudioMonitor(private val appContext: Context) {
         }
 
         private data class SpectralRatios(
-            val lowBandRatio: Float,   // bins 3..14  (~94–438 Hz, core 80–450 Hz snore band)
-            val midBandRatio: Float,   // bins 15..80 (~469–2500 Hz, core 500–2500 Hz speech band)
-            val highBandRatio: Float,  // bins 81..255 (> 2500 Hz)
-            val vocalBandRatio: Float  // bins 10..80 (~312–2500 Hz, Dream Talk speech energy)
+            val lowBandRatio: Float,
+            val midBandRatio: Float,
+            val highBandRatio: Float,
+            val vocalBandRatio: Float
         )
 
         private fun computeSpectralBandRatios(samples: DoubleArray): SpectralRatios {
@@ -601,17 +636,16 @@ class SleepAudioMonitor(private val appContext: Context) {
 
                 fftInPlace(re, im)
 
-                // 16000 / 512 = 31.25 Hz per bin; skip DC & <80 Hz AC/fan hum (bins 0..2)
                 for (bin in 3 until (FFT_SIZE / 2)) {
                     val power = re[bin] * re[bin] + im[bin] * im[bin]
                     totalEnergy += power
                     when {
-                        bin <= 14 -> lowEnergy += power  // ~94–438 Hz (80–450 Hz)
-                        bin <= 80 -> midEnergy += power  // ~469–2500 Hz (500–2500 Hz)
-                        else -> highEnergy += power      // > 2500 Hz
+                        bin <= 14 -> lowEnergy += power
+                        bin <= 80 -> midEnergy += power
+                        else -> highEnergy += power
                     }
                     if (bin in 10..80) {
-                        vocalEnergy += power             // ~312–2500 Hz
+                        vocalEnergy += power
                     }
                 }
             }
@@ -709,7 +743,7 @@ class SleepAudioMonitor(private val appContext: Context) {
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(SAMPLE_RATE) // >= 500ms HAL ring buffer at 16 kHz mono 16-bit
+                ).coerceAtLeast(SAMPLE_RATE)
 
                 audioRecord = AudioRecord(
                     MediaRecorder.AudioSource.MIC,
@@ -806,19 +840,18 @@ class SleepAudioMonitor(private val appContext: Context) {
                             val outcome = evaluateFullEvent(
                                 frames = capturedFrames,
                                 baselineDb = baselineAtTriggerDb,
-                                isRecurringBreathCadence = recurringLowGapMs in 1800L..6500L
+                                isRecurringBreathCadence = recurringLowGapMs in 1800L..6500L,
+                                soundModel = soundModel
                             )
 
                             Log.d(
                                 TAG,
-                                "finalLabel=${outcome.finalLabel}, durationMs=${outcome.durationMs}, " +
-                                    "peakDb=${fmt1(outcome.peakDb)}, avgDb=${fmt1(outcome.avgDb)}, " +
-                                    "ambientBaselineDb=${fmt1(outcome.ambientBaselineDb)}, peakDeltaDb=${fmt1(outcome.peakDeltaDb)}, " +
-                                    "lowBandEnergyRatio=${fmt2(outcome.lowBandEnergyRatio)}, midBandEnergyRatio=${fmt2(outcome.midBandEnergyRatio)}, " +
-                                    "highBandEnergyRatio=${fmt2(outcome.highBandEnergyRatio)}, zeroCrossingRate=${fmt3(outcome.zeroCrossingRate)}, " +
-                                    "syllablePeaks=${outcome.syllablePeaks}, attackMs=${outcome.attackMs}, " +
-                                    "coughScore=${fmt2(outcome.coughScore)}, snoreScore=${fmt2(outcome.snoreScore)}, " +
-                                    "talkScore=${fmt2(outcome.talkScore)}, margin=${fmt2(outcome.margin)}"
+                                "source=${outcome.classificationSource}, finalLabel=${outcome.finalLabel}, " +
+                                    "tfliteTop=[${outcome.tfliteTopPredictions}], " +
+                                    "scores[C=${fmt2(outcome.coughScore)}, S=${fmt2(outcome.snoreScore)}, T=${fmt2(outcome.talkScore)}, noise=${fmt2(outcome.tfliteRoomNoiseScore)}, margin=${fmt2(outcome.margin)}], " +
+                                    "dsp[dur=${outcome.durationMs}ms, peakDb=${fmt1(outcome.peakDb)}, avgDb=${fmt1(outcome.avgDb)}, baseDb=${fmt1(outcome.ambientBaselineDb)}, " +
+                                    "delta=+${fmt1(outcome.peakDeltaDb)}, low=${fmt2(outcome.lowBandEnergyRatio)}, mid=${fmt2(outcome.midBandEnergyRatio)}, " +
+                                    "high=${fmt2(outcome.highBandEnergyRatio)}, zcr=${fmt3(outcome.zeroCrossingRate)}, syl=${outcome.syllablePeaks}]"
                             )
 
                             if (outcome.lowBandEnergyRatio >= 0.38f && outcome.durationMs >= 450L) {
@@ -866,8 +899,7 @@ class SleepAudioMonitor(private val appContext: Context) {
                                             durationSeconds = durationSecs,
                                             clipFilePath = savedPath,
                                             confidence = outcome.confidence,
-                                            debugScores = "C:${fmt2(outcome.coughScore)} S:${fmt2(outcome.snoreScore)} T:${fmt2(outcome.talkScore)} | " +
-                                                "L:${fmt2(outcome.lowBandEnergyRatio)} M:${fmt2(outcome.midBandEnergyRatio)} | ${outcome.durationMs}ms"
+                                            debugScores = "${outcome.classificationSource} | C:${fmt2(outcome.coughScore)} S:${fmt2(outcome.snoreScore)} T:${fmt2(outcome.talkScore)} | ${outcome.durationMs}ms"
                                         )
                                     )
                                 }
@@ -902,6 +934,11 @@ class SleepAudioMonitor(private val appContext: Context) {
         monitorJob = null
         _isMonitoring.value = false
         _liveDb.value = 0
+    }
+
+    fun release() {
+        stop()
+        soundModel.close()
     }
 
     private fun saveWavClip(
