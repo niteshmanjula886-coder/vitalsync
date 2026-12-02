@@ -1712,6 +1712,9 @@ fun SleepDetailScreen(
             onRequestMicPermission = {
                 pendingLaunchSleepAfterMicPrompt = false
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            },
+            onDeleteEvent = { evt ->
+                sleepSessionManager.deleteSessionAudioEvent(evt.id)
             }
         )
 
@@ -2474,11 +2477,14 @@ private fun SleepAudioEventsSection(
     events: List<SleepAudioEvent>,
     hasMicPermission: Boolean,
     isDark: Boolean,
-    onRequestMicPermission: () -> Unit
+    onRequestMicPermission: () -> Unit,
+    onDeleteEvent: (SleepAudioEvent) -> Unit
 ) {
     val context = LocalContext.current
     var playingEventId by remember { mutableStateOf<String?>(null) }
     var mediaPlayerRef by remember { mutableStateOf<MediaPlayer?>(null) }
+    var selectedCategory by remember { mutableStateOf<String?>(null) }
+    var inspectedEvent by remember { mutableStateOf<SleepAudioEvent?>(null) }
 
     fun stopPlayback() {
         try {
@@ -2494,6 +2500,38 @@ private fun SleepAudioEventsSection(
         }
     }
 
+    fun togglePlayback(evt: SleepAudioEvent) {
+        if (playingEventId == evt.id) {
+            stopPlayback()
+            return
+        }
+        stopPlayback()
+        val clipFile = File(evt.clipFilePath)
+        if (!clipFile.exists()) {
+            Toast.makeText(context, "Audio clip unavailable", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val player = MediaPlayer().apply {
+                setDataSource(evt.clipFilePath)
+                setOnCompletionListener { stopPlayback() }
+                prepare()
+                start()
+            }
+            mediaPlayerRef = player
+            playingEventId = evt.id
+        } catch (_: Exception) {
+            stopPlayback()
+            Toast.makeText(context, "Unable to play audio clip", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun handleDelete(evt: SleepAudioEvent) {
+        if (playingEventId == evt.id) stopPlayback()
+        if (inspectedEvent?.id == evt.id) inspectedEvent = null
+        onDeleteEvent(evt)
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             stopPlayback()
@@ -2503,6 +2541,12 @@ private fun SleepAudioEventsSection(
     val snoreCount = events.count { it.category == SleepAudioCategory.SNORING }
     val talkCount = events.count { it.category == SleepAudioCategory.DREAM_TALK }
     val coughCount = events.count { it.category == SleepAudioCategory.COUGHING }
+    val filteredEvents = if (selectedCategory == null) {
+        events
+    } else {
+        events.filter { it.category == selectedCategory }
+    }
+    val activeInspectedEvent = inspectedEvent?.takeIf { current -> events.any { it.id == current.id } }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -2542,7 +2586,7 @@ private fun SleepAudioEventsSection(
             }
 
             Text(
-                text = "Local ambient audio clips gated by dB spikes (Snoring, Dream Talk, Coughing, Unclassified):",
+                text = "Tap a category card to filter, or tap any event row to inspect full details:",
                 fontSize = 12.sp,
                 color = if (isDark) CarbonDarkTextSecondary else Color(0xFF6B7280),
                 modifier = Modifier.padding(top = 3.dp)
@@ -2550,7 +2594,7 @@ private fun SleepAudioEventsSection(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // 3 Category Summary Chips
+            // 3 Clickable Category Filter Chips
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2560,6 +2604,14 @@ private fun SleepAudioEventsSection(
                     count = snoreCount,
                     color = Color(0xFF818CF8),
                     isDark = isDark,
+                    isSelected = selectedCategory == SleepAudioCategory.SNORING,
+                    onClick = {
+                        selectedCategory = if (selectedCategory == SleepAudioCategory.SNORING) {
+                            null
+                        } else {
+                            SleepAudioCategory.SNORING
+                        }
+                    },
                     modifier = Modifier.weight(1f)
                 )
                 AudioCategoryCountChip(
@@ -2567,6 +2619,14 @@ private fun SleepAudioEventsSection(
                     count = talkCount,
                     color = Color(0xFF34D399),
                     isDark = isDark,
+                    isSelected = selectedCategory == SleepAudioCategory.DREAM_TALK,
+                    onClick = {
+                        selectedCategory = if (selectedCategory == SleepAudioCategory.DREAM_TALK) {
+                            null
+                        } else {
+                            SleepAudioCategory.DREAM_TALK
+                        }
+                    },
                     modifier = Modifier.weight(1f)
                 )
                 AudioCategoryCountChip(
@@ -2574,6 +2634,14 @@ private fun SleepAudioEventsSection(
                     count = coughCount,
                     color = Color(0xFFF59E0B),
                     isDark = isDark,
+                    isSelected = selectedCategory == SleepAudioCategory.COUGHING,
+                    onClick = {
+                        selectedCategory = if (selectedCategory == SleepAudioCategory.COUGHING) {
+                            null
+                        } else {
+                            SleepAudioCategory.COUGHING
+                        }
+                    },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -2626,28 +2694,46 @@ private fun SleepAudioEventsSection(
                     fontSize = 12.5.sp,
                     color = if (isDark) CarbonDarkTextSecondary else Color(0xFF6B7280)
                 )
+            } else if (filteredEvents.isEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (isDark) CarbonDarkSurfaceVariant else Color(0xFFF8FAFC))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "No ${selectedCategory.orEmpty()} events recorded.",
+                        fontSize = 12.5.sp,
+                        color = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B)
+                    )
+                    TextButton(
+                        onClick = { selectedCategory = null },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "Show all",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isDark) CarbonDarkPurpleAccent else Color(0xFF7C3AED)
+                        )
+                    }
+                }
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    events.take(15).forEach { evt ->
+                    filteredEvents.take(15).forEach { evt ->
                         val isPlaying = playingEventId == evt.id
-                        val badgeColor = when (evt.category) {
-                            SleepAudioCategory.SNORING -> Color(0xFF818CF8)
-                            SleepAudioCategory.COUGHING -> Color(0xFFF59E0B)
-                            SleepAudioCategory.DREAM_TALK -> Color(0xFF34D399)
-                            else -> Color(0xFF94A3B8)
-                        }
-                        val badgeIcon = when (evt.category) {
-                            SleepAudioCategory.SNORING -> Icons.Rounded.Bedtime
-                            SleepAudioCategory.COUGHING -> Icons.Rounded.GraphicEq
-                            SleepAudioCategory.DREAM_TALK -> Icons.Rounded.RecordVoiceOver
-                            else -> Icons.Rounded.Hearing
-                        }
+                        val badgeColor = audioCategoryColor(evt.category)
+                        val badgeIcon = audioCategoryIcon(evt.category)
 
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(if (isDark) CarbonDarkSurfaceVariant else Color(0xFFF8FAFC))
+                                .clickable { inspectedEvent = evt }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
@@ -2678,7 +2764,7 @@ private fun SleepAudioEventsSection(
                                         fontWeight = FontWeight.Bold,
                                         color = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827),
                                         maxLines = 1,
-                                        softWrap = false
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                                     )
                                     Text(
                                         text = "Peak ${evt.peakDb}dB · Avg ${evt.avgDb}dB · ${evt.durationSeconds}s",
@@ -2690,46 +2776,205 @@ private fun SleepAudioEventsSection(
                                 }
                             }
 
-                            IconButton(
-                                onClick = {
-                                    if (isPlaying) {
-                                        stopPlayback()
-                                    } else {
-                                        stopPlayback()
-                                        val clipFile = File(evt.clipFilePath)
-                                        if (!clipFile.exists()) {
-                                            Toast.makeText(context, "Audio clip unavailable", Toast.LENGTH_SHORT).show()
-                                        } else {
-                                            try {
-                                                val player = MediaPlayer().apply {
-                                                    setDataSource(evt.clipFilePath)
-                                                    setOnCompletionListener { stopPlayback() }
-                                                    prepare()
-                                                    start()
-                                                }
-                                                mediaPlayerRef = player
-                                                playingEventId = evt.id
-                                            } catch (_: Exception) {
-                                                stopPlayback()
-                                                Toast.makeText(context, "Unable to play audio clip", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                    }
-                                },
-                                modifier = Modifier.size(34.dp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                Icon(
-                                    imageVector = if (isPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (isPlaying) "Stop" else "Play",
-                                    tint = badgeColor,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                                IconButton(
+                                    onClick = { togglePlayback(evt) },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                        contentDescription = if (isPlaying) "Stop" else "Play",
+                                        tint = badgeColor,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = { handleDelete(evt) },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Delete event",
+                                        tint = if (isDark) CarbonDarkTextSecondary else Color(0xFF94A3B8),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (activeInspectedEvent != null) {
+        val badgeColor = audioCategoryColor(activeInspectedEvent.category)
+        val badgeIcon = audioCategoryIcon(activeInspectedEvent.category)
+        val isPlayingDetail = playingEventId == activeInspectedEvent.id
+        val confidencePercent = (activeInspectedEvent.confidence * 100f).roundToInt().coerceIn(0, 100)
+
+        AlertDialog(
+            onDismissRequest = { inspectedEvent = null },
+            containerColor = if (isDark) CarbonDarkSurface else Color.White,
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(badgeColor.copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = badgeIcon,
+                            contentDescription = null,
+                            tint = badgeColor,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                    Text(
+                        text = activeInspectedEvent.category,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827)
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    AudioEventDetailRow(
+                        label = "Timestamp",
+                        value = activeInspectedEvent.formattedTime,
+                        isDark = isDark
+                    )
+                    AudioEventDetailRow(
+                        label = "Peak / Average dB",
+                        value = "Peak ${activeInspectedEvent.peakDb} dB · Avg ${activeInspectedEvent.avgDb} dB",
+                        isDark = isDark
+                    )
+                    AudioEventDetailRow(
+                        label = "Duration",
+                        value = "${activeInspectedEvent.durationSeconds}s",
+                        isDark = isDark
+                    )
+                    AudioEventDetailRow(
+                        label = "Confidence",
+                        value = if (activeInspectedEvent.confidence > 0f) "$confidencePercent%" else "Recorded spike",
+                        isDark = isDark
+                    )
+
+                    if (activeInspectedEvent.debugScores.isNotBlank()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isDark) CarbonDarkSurfaceVariant else Color(0xFFF8FAFC))
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = "Classification Scores",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B)
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = activeInspectedEvent.debugScores,
+                                fontSize = 12.sp,
+                                color = if (isDark) CarbonDarkTextPrimary else Color(0xFF1E293B)
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = { togglePlayback(activeInspectedEvent) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = badgeColor.copy(alpha = 0.16f),
+                            contentColor = badgeColor
+                        ),
+                        elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isPlayingDetail) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isPlayingDetail) "Stop Audio Clip" else "Play Audio Clip",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { inspectedEvent = null }) {
+                    Text(
+                        text = "Close",
+                        color = if (isDark) CarbonDarkTextPrimary else Color(0xFF334155),
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { handleDelete(activeInspectedEvent) }) {
+                    Text(
+                        text = "Delete",
+                        color = Color(0xFFEF4444),
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        )
+    }
+}
+
+private fun audioCategoryColor(category: String): Color = when (category) {
+    SleepAudioCategory.SNORING -> Color(0xFF818CF8)
+    SleepAudioCategory.COUGHING -> Color(0xFFF59E0B)
+    SleepAudioCategory.DREAM_TALK -> Color(0xFF34D399)
+    else -> Color(0xFF94A3B8)
+}
+
+private fun audioCategoryIcon(category: String) = when (category) {
+    SleepAudioCategory.SNORING -> Icons.Rounded.Bedtime
+    SleepAudioCategory.COUGHING -> Icons.Rounded.GraphicEq
+    SleepAudioCategory.DREAM_TALK -> Icons.Rounded.RecordVoiceOver
+    else -> Icons.Rounded.Hearing
+}
+
+@Composable
+private fun AudioEventDetailRow(
+    label: String,
+    value: String,
+    isDark: Boolean
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            color = if (isDark) CarbonDarkTextSecondary else Color(0xFF64748B)
+        )
+        Text(
+            text = value,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (isDark) CarbonDarkTextPrimary else Color(0xFF0F172A)
+        )
     }
 }
 
@@ -2739,12 +2984,30 @@ private fun AudioCategoryCountChip(
     count: Int,
     color: Color,
     isDark: Boolean,
+    isSelected: Boolean,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val bgColor = when {
+        isSelected && isDark -> color.copy(alpha = 0.22f)
+        isSelected -> color.copy(alpha = 0.18f)
+        isDark -> CarbonDarkSurfaceVariant
+        else -> color.copy(alpha = 0.09f)
+    }
+    val borderColor = if (isSelected) {
+        color
+    } else if (isDark) {
+        CarbonDarkBorder
+    } else {
+        Color.Transparent
+    }
+
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .background(if (isDark) CarbonDarkSurfaceVariant else color.copy(alpha = 0.09f))
+            .background(bgColor)
+            .border(width = if (isSelected) 1.5.dp else 1.dp, color = borderColor, shape = RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 9.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -2757,8 +3020,8 @@ private fun AudioCategoryCountChip(
         Text(
             text = label,
             fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = if (isDark) CarbonDarkTextSecondary else Color(0xFF475569),
+            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+            color = if (isSelected) color else if (isDark) CarbonDarkTextSecondary else Color(0xFF475569),
             maxLines = 1,
             softWrap = false
         )

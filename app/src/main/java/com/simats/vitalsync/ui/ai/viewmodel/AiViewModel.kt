@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.simats.vitalsync.data.ai.LiveUserContextBuilder
+import com.simats.vitalsync.data.local.AiChatLocalStore
 import com.simats.vitalsync.data.local.SessionManager
 import com.simats.vitalsync.data.model.ai.AiChatSessionDto
 import com.simats.vitalsync.data.model.ai.AiDailyInsightDto
@@ -14,6 +15,7 @@ import com.simats.vitalsync.data.model.profile.WeeklyReportDto
 import com.simats.vitalsync.data.network.ApiConstants
 import com.simats.vitalsync.data.repository.AiRepository
 import com.simats.vitalsync.data.repository.Resource
+import com.simats.vitalsync.ui.ai.AiChatAssistantRules
 import com.simats.vitalsync.ui.ai.ChatMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +36,7 @@ import java.util.UUID
 data class AiUiState(
     val messages: List<ChatMessage> = emptyList(),
     val sessions: List<AiChatSessionDto> = emptyList(),
+    val sessionSearchTexts: Map<Int, String> = emptyMap(),
     val currentSessionId: Int? = null,
     val currentSessionTitle: String = "New Chat",
     val isLoadingMessages: Boolean = false,
@@ -52,7 +55,8 @@ data class AiUiState(
 
 class AiViewModel(
     application: Application,
-    private val repository: AiRepository = AiRepository(sessionManager = SessionManager.getInstance(application))
+    private val repository: AiRepository = AiRepository(sessionManager = SessionManager.getInstance(application)),
+    private val localStore: AiChatLocalStore = AiChatLocalStore(application)
 ) : AndroidViewModel(application) {
 
     private val _uiState = MutableStateFlow(AiUiState())
@@ -62,6 +66,8 @@ class AiViewModel(
     val isAiThinking: StateFlow<Boolean> = _isAiThinking.asStateFlow()
 
     private var generationJob: Job? = null
+    private var preferEmptyNewChat: Boolean = false
+    private var silentCancelOnSwitch: Boolean = false
 
     init {
         if (SessionManager.getInstance(application).isLoggedIn()) {
@@ -69,6 +75,21 @@ class AiViewModel(
             loadDailyInsight()
             loadWeeklyTrends()
         }
+    }
+
+    private fun resolveIdentity(userId: Int? = null, email: String? = null): Pair<Int?, String?> {
+        val resolvedUserId = userId?.takeIf { it > 0 } ?: repository.getCurrentUserId()
+        val resolvedEmail = email?.takeIf { it.isNotBlank() } ?: repository.getCurrentUserEmail()
+        return resolvedUserId to resolvedEmail
+    }
+
+    private fun readLocalSessionsAndSearch(
+        userId: Int?,
+        email: String?
+    ): Pair<List<AiChatSessionDto>, Map<Int, String>> {
+        val sessions = localStore.getSessions(userId, email)
+        val searchTexts = localStore.getSessionMessageSearchTexts(userId, email, sessions)
+        return sessions to searchTexts
     }
 
     private fun getCurrentTimeText(): String {
@@ -138,15 +159,28 @@ class AiViewModel(
 
     fun loadSessions(userId: Int? = null, email: String? = null) {
         viewModelScope.launch(Dispatchers.IO) {
+            val (resolvedUserId, resolvedEmail) = resolveIdentity(userId, email)
+            val (cachedLocal, cachedSearch) = readLocalSessionsAndSearch(resolvedUserId, resolvedEmail)
+            if (cachedLocal.isNotEmpty()) {
+                _uiState.update { it.copy(sessions = cachedLocal, sessionSearchTexts = cachedSearch) }
+            }
             _uiState.update { it.copy(isLoadingSessions = true) }
             try {
-                val resolvedUserId = userId ?: repository.getCurrentUserId()
-                val resolvedEmail = email?.takeIf { it.isNotBlank() } ?: repository.getCurrentUserEmail()
                 when (val result = withTimeout(8_000L) { repository.getSessions(userId = resolvedUserId, email = resolvedEmail) }) {
                     is Resource.Success -> {
+                        val latestLocal = localStore.getSessions(resolvedUserId, resolvedEmail)
+                        val deletedIds = localStore.getDeletedSessionIds(resolvedUserId, resolvedEmail)
+                        val merged = AiChatLocalStore.mergeRemoteAndLocalSessions(
+                            remote = result.data,
+                            local = latestLocal,
+                            deletedIds = deletedIds
+                        )
+                        localStore.saveSessions(resolvedUserId, resolvedEmail, merged)
+                        val searchTexts = localStore.getSessionMessageSearchTexts(resolvedUserId, resolvedEmail, merged)
                         _uiState.update {
                             it.copy(
-                                sessions = result.data,
+                                sessions = merged,
+                                sessionSearchTexts = searchTexts,
                                 isLoadingSessions = false
                             )
                         }
@@ -166,21 +200,77 @@ class AiViewModel(
 
     fun loadSessionsAndInitialChat(userId: Int? = null, email: String? = null) {
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isLoadingSessions = true, isLoadingMessages = true) }
-            val resolvedUserId = userId ?: repository.getCurrentUserId()
-            val resolvedEmail = email?.takeIf { it.isNotBlank() } ?: repository.getCurrentUserEmail()
+            val (resolvedUserId, resolvedEmail) = resolveIdentity(userId, email)
+            val (cachedLocalSessions, cachedSearchTexts) = readLocalSessionsAndSearch(resolvedUserId, resolvedEmail)
+
+            if (preferEmptyNewChat) {
+                _uiState.update {
+                    it.copy(
+                        sessions = cachedLocalSessions,
+                        sessionSearchTexts = cachedSearchTexts,
+                        isLoadingSessions = cachedLocalSessions.isEmpty(),
+                        isLoadingMessages = false
+                    )
+                }
+            } else {
+                val activeLocal = _uiState.value.currentSessionId?.let { activeId ->
+                    cachedLocalSessions.firstOrNull { it.id == activeId }
+                } ?: cachedLocalSessions.firstOrNull()
+                val cachedMessages = activeLocal?.let {
+                    localStore.getMessages(resolvedUserId, resolvedEmail, it.id)
+                }.orEmpty()
+
+                _uiState.update {
+                    it.copy(
+                        sessions = cachedLocalSessions,
+                        sessionSearchTexts = cachedSearchTexts,
+                        currentSessionId = activeLocal?.id ?: it.currentSessionId,
+                        currentSessionTitle = activeLocal?.title ?: it.currentSessionTitle,
+                        messages = if (cachedMessages.isNotEmpty()) cachedMessages else it.messages,
+                        isLoadingSessions = cachedLocalSessions.isEmpty(),
+                        isLoadingMessages = activeLocal != null && cachedMessages.isEmpty()
+                    )
+                }
+            }
+
             try {
                 when (val sessResult = withTimeout(8_000L) { repository.getSessions(userId = resolvedUserId, email = resolvedEmail) }) {
                     is Resource.Success -> {
-                        val sessions = sessResult.data
+                        val latestLocal = localStore.getSessions(resolvedUserId, resolvedEmail)
+                        val deletedIds = localStore.getDeletedSessionIds(resolvedUserId, resolvedEmail)
+                        val sessions = AiChatLocalStore.mergeRemoteAndLocalSessions(
+                            remote = sessResult.data,
+                            local = latestLocal,
+                            deletedIds = deletedIds
+                        )
+                        localStore.saveSessions(resolvedUserId, resolvedEmail, sessions)
+                        val searchTexts = localStore.getSessionMessageSearchTexts(resolvedUserId, resolvedEmail, sessions)
+
+                        if (preferEmptyNewChat) {
+                            _uiState.update {
+                                it.copy(
+                                    sessions = sessions,
+                                    sessionSearchTexts = searchTexts,
+                                    isLoadingSessions = false,
+                                    isLoadingMessages = false
+                                )
+                            }
+                            return@launch
+                        }
+
                         val activeId = _uiState.value.currentSessionId?.takeIf { id -> sessions.any { it.id == id } }
-                        val targetSession = if (activeId != null) sessions.firstOrNull { it.id == activeId } else sessions.firstOrNull()
+                        val targetSession = if (activeId != null) {
+                            sessions.firstOrNull { it.id == activeId }
+                        } else {
+                            sessions.firstOrNull()
+                        }
                         val targetSessionId = targetSession?.id
                         val targetTitle = targetSession?.title ?: "New Chat"
 
                         _uiState.update {
                             it.copy(
                                 sessions = sessions,
+                                sessionSearchTexts = searchTexts,
                                 currentSessionId = targetSessionId,
                                 currentSessionTitle = targetTitle,
                                 isLoadingSessions = false
@@ -190,19 +280,18 @@ class AiViewModel(
                         if (targetSessionId != null) {
                             loadChatMessages(targetSessionId, userId = resolvedUserId, email = resolvedEmail)
                         } else {
-                            loadChatHistory(userId = resolvedUserId, email = resolvedEmail)
+                            _uiState.update { it.copy(isLoadingMessages = false) }
                         }
                     }
                     is Resource.Error -> {
-                        _uiState.update { it.copy(isLoadingSessions = false) }
-                        loadChatHistory(userId = resolvedUserId, email = resolvedEmail)
+                        _uiState.update { it.copy(isLoadingSessions = false, isLoadingMessages = false) }
                     }
                     is Resource.Loading -> {}
                 }
             } catch (_: Exception) {
                 _uiState.update { it.copy(isLoadingSessions = false, isLoadingMessages = false) }
             } finally {
-                _uiState.update { it.copy(isLoadingSessions = false) }
+                _uiState.update { it.copy(isLoadingSessions = false, isLoadingMessages = false) }
             }
         }
     }
@@ -213,9 +302,29 @@ class AiViewModel(
         email: String? = null
     ) {
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isLoadingMessages = true, errorMessage = null) }
-            val resolvedUserId = userId ?: repository.getCurrentUserId()
-            val resolvedEmail = email?.takeIf { it.isNotBlank() } ?: repository.getCurrentUserEmail()
+            val (resolvedUserId, resolvedEmail) = resolveIdentity(userId, email)
+            val cachedMessages = if (sessionId != null) {
+                localStore.getMessages(resolvedUserId, resolvedEmail, sessionId)
+            } else {
+                emptyList()
+            }
+            if (cachedMessages.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        messages = cachedMessages,
+                        isLoadingMessages = false,
+                        errorMessage = null
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(isLoadingMessages = true, errorMessage = null) }
+            }
+
+            if (sessionId == null || sessionId < 0) {
+                _uiState.update { it.copy(isLoadingMessages = false) }
+                return@launch
+            }
+
             try {
                 when (val result = withTimeout(8_000L) { repository.getChatMessages(sessionId = sessionId, userId = resolvedUserId, email = resolvedEmail) }) {
                     is Resource.Success -> {
@@ -229,11 +338,32 @@ class AiViewModel(
                                 timeText = dto.timeText.ifEmpty { getCurrentTimeText() }
                             )
                         }
+                        val effectiveMessages = if (domainMessages.isNotEmpty()) domainMessages else cachedMessages
+                        val resolvedTitle = resp.sessionTitle?.takeIf { it.isNotBlank() } ?: _uiState.value.currentSessionTitle
+                        val effectiveSessionId = resp.sessionId ?: sessionId
+                        if (effectiveMessages.isNotEmpty()) {
+                            val existingSess = localStore.getSessions(resolvedUserId, resolvedEmail)
+                                .firstOrNull { it.id == effectiveSessionId }
+                            val updatedSess = (existingSess ?: AiChatSessionDto(
+                                id = effectiveSessionId,
+                                title = resolvedTitle,
+                                createdAt = AiChatLocalStore.nowStorageTimestamp(),
+                                updatedAt = AiChatLocalStore.nowStorageTimestamp()
+                            )).copy(
+                                title = resolvedTitle.ifBlank { existingSess?.title ?: "New Chat" },
+                                messageCount = maxOf(existingSess?.messageCount ?: 0, effectiveMessages.size),
+                                lastMessage = effectiveMessages.lastOrNull()?.text.orEmpty()
+                            )
+                            localStore.saveSessionAndMessages(resolvedUserId, resolvedEmail, updatedSess, effectiveMessages)
+                        }
+                        val (updatedSessions, updatedSearchTexts) = readLocalSessionsAndSearch(resolvedUserId, resolvedEmail)
                         _uiState.update {
                             it.copy(
-                                messages = domainMessages,
-                                currentSessionId = resp.sessionId ?: sessionId,
-                                currentSessionTitle = resp.sessionTitle ?: it.currentSessionTitle,
+                                messages = effectiveMessages,
+                                currentSessionId = effectiveSessionId,
+                                currentSessionTitle = resolvedTitle,
+                                sessions = updatedSessions.ifEmpty { it.sessions },
+                                sessionSearchTexts = if (updatedSearchTexts.isNotEmpty()) updatedSearchTexts else it.sessionSearchTexts,
                                 isLoadingMessages = false
                             )
                         }
@@ -242,7 +372,7 @@ class AiViewModel(
                         _uiState.update {
                             it.copy(
                                 isLoadingMessages = false,
-                                errorMessage = result.message
+                                errorMessage = if (cachedMessages.isEmpty()) result.message else null
                             )
                         }
                     }
@@ -257,45 +387,74 @@ class AiViewModel(
     }
 
     fun selectSession(session: AiChatSessionDto, userId: Int? = null, email: String? = null) {
+        preferEmptyNewChat = false
+        if (generationJob?.isActive == true) {
+            silentCancelOnSwitch = true
+            generationJob?.cancel()
+            generationJob = null
+            _isAiThinking.value = false
+        }
         if (_uiState.value.currentSessionId == session.id && _uiState.value.messages.isNotEmpty()) {
             return
         }
+        val (resolvedUserId, resolvedEmail) = resolveIdentity(userId, email)
+        val cachedMessages = localStore.getMessages(resolvedUserId, resolvedEmail, session.id)
         _uiState.update {
             it.copy(
                 currentSessionId = session.id,
-                currentSessionTitle = session.title,
-                messages = emptyList(),
+                currentSessionTitle = session.title.ifBlank { "New Chat" },
+                messages = cachedMessages,
+                isSending = false,
+                isAiThinking = false,
+                isGenerating = false,
                 errorMessage = null
             )
         }
-        loadChatMessages(session.id, userId = userId, email = email)
+        loadChatMessages(session.id, userId = resolvedUserId, email = resolvedEmail)
     }
 
     fun startNewChat() {
+        preferEmptyNewChat = true
+        if (generationJob?.isActive == true) {
+            silentCancelOnSwitch = true
+            generationJob?.cancel()
+            generationJob = null
+            _isAiThinking.value = false
+        }
         _uiState.update {
             it.copy(
                 currentSessionId = null,
                 currentSessionTitle = "New Chat",
                 messages = emptyList(),
+                isSending = false,
+                isAiThinking = false,
+                isGenerating = false,
+                isLoadingMessages = false,
                 errorMessage = null
             )
         }
     }
 
     fun deleteSession(sessionId: Int, userId: Int? = null, email: String? = null) {
+        val (resolvedUserId, resolvedEmail) = resolveIdentity(userId, email)
+        val wasActive = (_uiState.value.currentSessionId == sessionId)
+        localStore.deleteSession(resolvedUserId, resolvedEmail, sessionId)
+        val (updatedLocal, updatedSearch) = readLocalSessionsAndSearch(resolvedUserId, resolvedEmail)
+        _uiState.update { it.copy(sessions = updatedLocal, sessionSearchTexts = updatedSearch) }
+        if (wasActive) {
+            startNewChat()
+        }
+
+        if (sessionId <= 0) return
+
         viewModelScope.launch(Dispatchers.IO) {
-            val resolvedUserId = userId ?: repository.getCurrentUserId()
-            val resolvedEmail = email?.takeIf { it.isNotBlank() } ?: repository.getCurrentUserEmail()
             when (repository.deleteSession(sessionId, userId = resolvedUserId, email = resolvedEmail)) {
                 is Resource.Success -> {
-                    val wasActive = (_uiState.value.currentSessionId == sessionId)
+                    localStore.clearDeletedTombstone(resolvedUserId, resolvedEmail, sessionId)
                     loadSessions(userId = resolvedUserId, email = resolvedEmail)
-                    if (wasActive) {
-                        startNewChat()
-                    }
                 }
                 is Resource.Error -> {
-                    loadSessions(userId = resolvedUserId, email = resolvedEmail)
+                    // Keep local tombstone so deleted item stays removed offline
                 }
                 is Resource.Loading -> {}
             }
@@ -306,17 +465,28 @@ class AiViewModel(
         val trimmed = prompt.trim()
         if (trimmed.isEmpty()) return
 
+        preferEmptyNewChat = false
+        silentCancelOnSwitch = false
         val userMsgId = UUID.randomUUID().toString()
         val timeNow = getCurrentTimeText()
-        val activeSessionId = _uiState.value.currentSessionId
-        val priorMessages = _uiState.value.messages
-        val resolvedUserId = if (userId > 0) userId else (repository.getCurrentUserId() ?: 0)
-        val resolvedEmail = email?.takeIf { it.isNotBlank() } ?: repository.getCurrentUserEmail()
+        val (resolvedUserId, resolvedEmail) = resolveIdentity(userId, email)
+        val currentState = _uiState.value
+        val activeSessionId = currentState.currentSessionId
+        val effectiveLocalSessionId = activeSessionId ?: AiChatLocalStore.nextLocalSessionId(currentState.sessions)
+        val remoteSessionId = activeSessionId?.takeIf { it > 0 }
+        val priorMessages = currentState.messages
         val liveContextSnapshot = LiveUserContextBuilder.buildLiveContextSnapshot(
             context = getApplication(),
-            weeklyReport = _uiState.value.weeklyReport,
-            aiInsight = _uiState.value.aiInsight
+            weeklyReport = currentState.weeklyReport,
+            aiInsight = currentState.aiInsight
         )
+
+        val existingSession = currentState.sessions.firstOrNull { it.id == effectiveLocalSessionId }
+        val derivedTitle = AiChatLocalStore.deriveConciseSessionTitle(
+            firstPrompt = trimmed,
+            existingTitle = existingSession?.title ?: currentState.currentSessionTitle
+        )
+        val nowIso = AiChatLocalStore.nowStorageTimestamp()
 
         val optimisticUserMsg = ChatMessage(
             id = userMsgId,
@@ -324,12 +494,32 @@ class AiViewModel(
             text = trimmed,
             timeText = timeNow
         )
+        val updatedMessagesWithUser = priorMessages + optimisticUserMsg
+        val optimisticSession = AiChatSessionDto(
+            id = effectiveLocalSessionId,
+            title = derivedTitle,
+            messageCount = updatedMessagesWithUser.size,
+            lastMessage = trimmed,
+            createdAt = existingSession?.createdAt?.ifBlank { nowIso } ?: nowIso,
+            updatedAt = nowIso
+        )
+        localStore.saveSessionAndMessages(
+            userId = resolvedUserId,
+            email = resolvedEmail,
+            session = optimisticSession,
+            messages = updatedMessagesWithUser
+        )
 
-        // Optimistically append user message to UI immediately and activate thinking state
+        // Optimistically append user message to UI immediately and persist offline right away
         _isAiThinking.value = true
+        val (initialSessions, initialSearch) = readLocalSessionsAndSearch(resolvedUserId, resolvedEmail)
         _uiState.update {
             it.copy(
-                messages = it.messages + optimisticUserMsg,
+                messages = updatedMessagesWithUser,
+                sessions = initialSessions,
+                sessionSearchTexts = initialSearch,
+                currentSessionId = effectiveLocalSessionId,
+                currentSessionTitle = derivedTitle,
                 isSending = true,
                 isAiThinking = true,
                 isGenerating = true,
@@ -337,23 +527,74 @@ class AiViewModel(
             )
         }
 
-        fun appendErrorBubble(rawError: String) {
-            val formatted = if (rawError.startsWith("VitalSync AI", ignoreCase = true) ||
-                rawError.startsWith("Unable to reach", ignoreCase = true)
-            ) {
-                rawError
+        fun persistConversationSnapshot(targetSessionId: Int, targetTitle: String, msgs: List<ChatMessage>) {
+            val timestampNow = AiChatLocalStore.nowStorageTimestamp()
+            val updatedSess = optimisticSession.copy(
+                id = targetSessionId,
+                title = targetTitle.ifBlank { derivedTitle },
+                messageCount = msgs.size,
+                lastMessage = msgs.lastOrNull()?.text ?: trimmed,
+                updatedAt = timestampNow
+            )
+            if (effectiveLocalSessionId < 0 && targetSessionId > 0) {
+                localStore.migrateLocalSessionToRemote(
+                    userId = resolvedUserId,
+                    email = resolvedEmail,
+                    oldLocalId = effectiveLocalSessionId,
+                    newRemoteSession = updatedSess,
+                    messages = msgs
+                )
             } else {
-                "Unable to reach VitalSync AI: $rawError"
+                localStore.saveSessionAndMessages(
+                    userId = resolvedUserId,
+                    email = resolvedEmail,
+                    session = updatedSess,
+                    messages = msgs
+                )
             }
-            val errorNotice = ChatMessage(
+        }
+
+        if (AiChatAssistantRules.isJokeRequest(trimmed, priorMessages)) {
+            val jokeText = AiChatAssistantRules.pickNextJoke(priorMessages)
+            val jokeMsg = ChatMessage(
                 id = UUID.randomUUID().toString(),
                 sender = "AI",
-                text = formatted,
+                text = jokeText,
                 timeText = getCurrentTimeText()
             )
+            val finalJokeMessages = updatedMessagesWithUser + jokeMsg
+            persistConversationSnapshot(effectiveLocalSessionId, derivedTitle, finalJokeMessages)
+            val (jokeSessions, jokeSearch) = readLocalSessionsAndSearch(resolvedUserId, resolvedEmail)
+            _isAiThinking.value = false
             _uiState.update {
                 it.copy(
-                    messages = it.messages + errorNotice,
+                    messages = if (it.currentSessionId == effectiveLocalSessionId) finalJokeMessages else it.messages,
+                    sessions = jokeSessions,
+                    sessionSearchTexts = jokeSearch,
+                    isSending = false,
+                    isAiThinking = false,
+                    isGenerating = false,
+                    errorMessage = null
+                )
+            }
+            return
+        }
+
+        fun appendFallbackReply(rawError: String?) {
+            val fallbackMsg = ChatMessage(
+                id = UUID.randomUUID().toString(),
+                sender = "AI",
+                text = AiChatAssistantRules.FALLBACK_CANNOT_ASSIST,
+                timeText = getCurrentTimeText()
+            )
+            val msgsWithFallback = updatedMessagesWithUser + fallbackMsg
+            persistConversationSnapshot(effectiveLocalSessionId, derivedTitle, msgsWithFallback)
+            val (errSessions, errSearch) = readLocalSessionsAndSearch(resolvedUserId, resolvedEmail)
+            _uiState.update {
+                it.copy(
+                    messages = if (it.currentSessionId == effectiveLocalSessionId) msgsWithFallback else it.messages,
+                    sessions = errSessions,
+                    sessionSearchTexts = errSearch,
                     errorMessage = rawError
                 )
             }
@@ -363,9 +604,9 @@ class AiViewModel(
             try {
                 when (val result = withTimeout(180_000L) {
                     repository.sendAiChatMessage(
-                        userId = resolvedUserId,
+                        userId = resolvedUserId ?: 0,
                         message = trimmed,
-                        sessionId = activeSessionId,
+                        sessionId = remoteSessionId,
                         email = resolvedEmail,
                         conversationHistory = priorMessages,
                         liveContext = liveContextSnapshot
@@ -375,11 +616,16 @@ class AiViewModel(
                         val rawReply = result.data.reply?.takeIf { it.isNotBlank() }
                             ?: result.data.message?.takeIf { it.isNotBlank() }
                             ?: result.data.aiResponse?.text?.takeIf { it.isNotBlank() }
-                            ?: "VitalSync AI engine returned an empty response."
-                        val replyText = sanitizeAiReply(rawReply)
+                        val replyText = AiChatAssistantRules.normalizeAssistantReply(
+                            rawReply?.let { sanitizeAiReply(it) }
+                        )
 
-                        val returnedSessionId = result.data.sessionId ?: result.data.aiResponse?.sessionId ?: activeSessionId
-                        val returnedSessionTitle = result.data.sessionTitle?.takeIf { it.isNotBlank() } ?: _uiState.value.currentSessionTitle
+                        val returnedSessionId = result.data.sessionId
+                            ?: result.data.aiResponse?.sessionId
+                            ?: effectiveLocalSessionId
+                        val returnedSessionTitle = result.data.sessionTitle?.takeIf {
+                            it.isNotBlank() && !it.equals("New Chat", ignoreCase = true)
+                        } ?: derivedTitle
 
                         val aiMsg = ChatMessage(
                             id = result.data.aiResponse?.id?.ifBlank { null } ?: UUID.randomUUID().toString(),
@@ -387,39 +633,52 @@ class AiViewModel(
                             text = replyText,
                             timeText = result.data.aiResponse?.timeText?.ifBlank { null } ?: getCurrentTimeText()
                         )
+                        val finalMessages = updatedMessagesWithUser + aiMsg
+                        persistConversationSnapshot(returnedSessionId, returnedSessionTitle, finalMessages)
+                        val (finalSessions, finalSearch) = readLocalSessionsAndSearch(resolvedUserId, resolvedEmail)
 
                         _uiState.update {
+                            val isViewingSameThread = it.currentSessionId == effectiveLocalSessionId || it.currentSessionId == returnedSessionId
                             it.copy(
-                                messages = it.messages + aiMsg,
-                                currentSessionId = returnedSessionId,
-                                currentSessionTitle = returnedSessionTitle,
+                                messages = if (isViewingSameThread) finalMessages else it.messages,
+                                sessions = finalSessions,
+                                sessionSearchTexts = finalSearch,
+                                currentSessionId = if (isViewingSameThread) returnedSessionId else it.currentSessionId,
+                                currentSessionTitle = if (isViewingSameThread) returnedSessionTitle else it.currentSessionTitle,
                                 activeModelLabel = "VitalSync AI • Active"
                             )
                         }
 
-                        // Refresh sessions list so drawer shows saved conversation immediately
-                        loadSessions(userId = resolvedUserId.takeIf { id -> id > 0 }, email = resolvedEmail)
+                        // Refresh sessions list so drawer shows merged server + local history cleanly
+                        loadSessions(userId = resolvedUserId, email = resolvedEmail)
                     }
                     is Resource.Error -> {
-                        appendErrorBubble(result.message ?: "Failed to receive response from AI.")
+                        appendFallbackReply(result.message)
                     }
                     is Resource.Loading -> {}
                 }
             } catch (ce: CancellationException) {
-                val stoppedNotice = ChatMessage(
-                    id = UUID.randomUUID().toString(),
-                    sender = "AI",
-                    text = "Generation stopped.",
-                    timeText = getCurrentTimeText()
-                )
-                _uiState.update {
-                    it.copy(
-                        messages = it.messages + stoppedNotice,
-                        errorMessage = null
+                if (!silentCancelOnSwitch) {
+                    val stoppedNotice = ChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        sender = "AI",
+                        text = "Generation stopped.",
+                        timeText = getCurrentTimeText()
                     )
+                    val msgsWithStop = updatedMessagesWithUser + stoppedNotice
+                    persistConversationSnapshot(effectiveLocalSessionId, derivedTitle, msgsWithStop)
+                    val (stopSessions, stopSearch) = readLocalSessionsAndSearch(resolvedUserId, resolvedEmail)
+                    _uiState.update {
+                        it.copy(
+                            messages = if (it.currentSessionId == effectiveLocalSessionId) msgsWithStop else it.messages,
+                            sessions = stopSessions,
+                            sessionSearchTexts = stopSearch,
+                            errorMessage = null
+                        )
+                    }
                 }
             } catch (e: Exception) {
-                appendErrorBubble(ApiConstants.resolveNetworkErrorMessage(e))
+                appendFallbackReply(ApiConstants.resolveNetworkErrorMessage(e))
             } finally {
                 _isAiThinking.value = false
                 generationJob = null
@@ -435,6 +694,7 @@ class AiViewModel(
     }
 
     fun stopGeneration() {
+        silentCancelOnSwitch = false
         generationJob?.cancel()
         generationJob = null
         _isAiThinking.value = false
@@ -570,18 +830,15 @@ class AiViewModel(
     }
 
     fun clearChatHistory(userId: Int? = null, email: String? = null) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val resolvedUserId = userId ?: repository.getCurrentUserId()
-            val resolvedEmail = email?.takeIf { it.isNotBlank() } ?: repository.getCurrentUserEmail()
-            val currSessionId = _uiState.value.currentSessionId
-            if (currSessionId != null && currSessionId > 0) {
-                repository.deleteSession(currSessionId, userId = resolvedUserId, email = resolvedEmail)
-                loadSessions(userId = resolvedUserId, email = resolvedEmail)
-                startNewChat()
-            } else {
+        val (resolvedUserId, resolvedEmail) = resolveIdentity(userId, email)
+        val currSessionId = _uiState.value.currentSessionId
+        if (currSessionId != null) {
+            deleteSession(currSessionId, userId = resolvedUserId, email = resolvedEmail)
+        } else {
+            startNewChat()
+            viewModelScope.launch(Dispatchers.IO) {
                 repository.clearChatHistory(userId = resolvedUserId, email = resolvedEmail)
                 loadSessions(userId = resolvedUserId, email = resolvedEmail)
-                startNewChat()
             }
         }
     }
@@ -599,6 +856,10 @@ class AiViewModel(
     }
 
     fun resetState() {
+        preferEmptyNewChat = false
+        silentCancelOnSwitch = true
+        generationJob?.cancel()
+        generationJob = null
         _uiState.value = AiUiState()
         _isAiThinking.value = false
     }

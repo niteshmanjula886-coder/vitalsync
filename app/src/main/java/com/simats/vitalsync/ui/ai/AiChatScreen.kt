@@ -18,6 +18,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -64,6 +65,7 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -102,6 +104,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.simats.vitalsync.data.local.AiChatLocalStore
 import com.simats.vitalsync.data.local.SessionManager
 import com.simats.vitalsync.data.model.ai.AiChatSessionDto
 import com.simats.vitalsync.ui.ai.viewmodel.AiViewModel
@@ -205,6 +208,7 @@ fun AiChatScreen(
 
     ModalNavigationDrawer(
         drawerState = drawerState,
+        gesturesEnabled = true,
         drawerContent = {
             ModalDrawerSheet(
                 modifier = Modifier
@@ -215,15 +219,19 @@ fun AiChatScreen(
             ) {
                 ChatSessionsDrawerContent(
                     sessions = uiState.sessions,
+                    sessionSearchTexts = uiState.sessionSearchTexts,
                     currentSessionId = uiState.currentSessionId,
                     isLoading = uiState.isLoadingSessions,
                     isDark = isDark,
                     onNewChatClick = {
                         coroutineScope.launch { drawerState.close() }
+                        editingMessageIndex = null
+                        messageInput = ""
                         viewModel.startNewChat()
                     },
                     onSelectSession = { session ->
                         coroutineScope.launch { drawerState.close() }
+                        editingMessageIndex = null
                         viewModel.selectSession(
                             session = session,
                             userId = resolvedUserId,
@@ -260,15 +268,11 @@ fun AiChatScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .verticalScroll(scrollState)
-                ) {
+                // Pinned Top Bar with Circular Drawer Toggle, Branding & Grouped New Chat / Menu Pill
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    // Header Bar with Session History Drawer Toggle, Jr. Doctor Branding & Quick New Chat
+                    // Header Bar with Circular Drawer Toggle, VitalSync AI Branding & Grouped New Chat / Menu Pill
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -280,29 +284,11 @@ fun AiChatScreen(
                         ) {
                             IconButton(
                                 onClick = onBackClick,
-                                modifier = Modifier.size(36.dp)
+                                modifier = Modifier.size(34.dp)
                             ) {
                                 BackArrowIcon(
-                                    modifier = Modifier.size(20.dp),
+                                    modifier = Modifier.size(19.dp),
                                     color = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827)
-                                )
-                            }
-
-                            IconButton(
-                                onClick = {
-                                    viewModel.loadSessions(
-                                        userId = resolvedUserId,
-                                        email = resolvedEmail.ifBlank { null }
-                                    )
-                                    coroutineScope.launch { drawerState.open() }
-                                },
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Menu,
-                                    contentDescription = "Menu",
-                                    modifier = Modifier.size(22.dp),
-                                    tint = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827)
                                 )
                             }
 
@@ -310,7 +296,36 @@ fun AiChatScreen(
 
                             Box(
                                 modifier = Modifier
-                                    .size(34.dp)
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isDark) CarbonDarkSurfaceVariant else Color.White)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (isDark) CarbonDarkBorder else Color(0xFFE5E7EB),
+                                        shape = CircleShape
+                                    )
+                                    .clickable {
+                                        viewModel.loadSessions(
+                                            userId = resolvedUserId,
+                                            email = resolvedEmail.ifBlank { null }
+                                        )
+                                        coroutineScope.launch { drawerState.open() }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Menu,
+                                    contentDescription = "Open chat history",
+                                    modifier = Modifier.size(19.dp),
+                                    tint = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827)
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.width(8.dp))
+
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
                                     .clip(CircleShape)
                                     .background(if (isDark) CarbonDarkSurfaceVariant else Color(0xFFEDE9FE)),
                                 contentAlignment = Alignment.Center
@@ -318,7 +333,7 @@ fun AiChatScreen(
                                 Icon(
                                     imageVector = Icons.Rounded.HealthAndSafety,
                                     contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(17.dp),
                                     tint = if (isDark) Color(0xFFC084FC) else Color(0xFF7C3AED)
                                 )
                             }
@@ -327,7 +342,7 @@ fun AiChatScreen(
 
                             Text(
                                 text = "VitalSync AI",
-                                fontSize = 17.sp,
+                                fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827),
                                 maxLines = 1,
@@ -336,74 +351,111 @@ fun AiChatScreen(
                             )
                         }
 
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            // Quick New Chat Action Button
-                            IconButton(
-                                onClick = { viewModel.startNewChat() },
-                                modifier = Modifier.size(36.dp)
+                        // Single Rounded Pill: Compose / New Chat (Left) + Vertical 3-Dot Overflow Menu (Right)
+                        Box {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(if (isDark) CarbonDarkSurfaceVariant else Color.White)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (isDark) CarbonDarkBorder else Color(0xFFE5E7EB),
+                                        shape = RoundedCornerShape(20.dp)
+                                    )
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Edit,
-                                    contentDescription = "New Chat",
-                                    modifier = Modifier.size(18.dp),
-                                    tint = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827)
-                                )
-                            }
+                                IconButton(
+                                    onClick = {
+                                        editingMessageIndex = null
+                                        messageInput = ""
+                                        viewModel.startNewChat()
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.EditNote,
+                                        contentDescription = "New Chat",
+                                        modifier = Modifier.size(19.dp),
+                                        tint = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827)
+                                    )
+                                }
 
-                            Box {
+                                Box(
+                                    modifier = Modifier
+                                        .width(1.dp)
+                                        .height(16.dp)
+                                        .background(if (isDark) CarbonDarkBorder else Color(0xFFE5E7EB))
+                                )
+
                                 IconButton(
                                     onClick = { showMenu = true },
-                                    modifier = Modifier.size(36.dp)
+                                    modifier = Modifier.size(32.dp)
                                 ) {
-                                    Text(
-                                        text = "•••",
-                                        fontSize = 18.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isDark) CarbonDarkTextSecondary else Color(0xFF6B7280)
+                                    Icon(
+                                        imageVector = Icons.Rounded.MoreVert,
+                                        contentDescription = "Chat options",
+                                        modifier = Modifier.size(18.dp),
+                                        tint = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827)
                                     )
                                 }
+                            }
 
-                                DropdownMenu(
-                                    expanded = showMenu,
-                                    onDismissRequest = { showMenu = false }
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("+ New Chat") },
-                                        onClick = {
-                                            showMenu = false
-                                            viewModel.startNewChat()
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Chat History") },
-                                        onClick = {
-                                            showMenu = false
-                                            viewModel.loadSessions(
-                                                userId = resolvedUserId,
-                                                email = resolvedEmail.ifBlank { null }
-                                            )
-                                            coroutineScope.launch { drawerState.open() }
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Clear Current Chat") },
-                                        onClick = {
-                                            showMenu = false
-                                            viewModel.clearChatHistory(
-                                                userId = resolvedUserId,
-                                                email = resolvedEmail.ifBlank { null }
-                                            )
-                                        }
-                                    )
-                                }
+                            DropdownMenu(
+                                expanded = showMenu,
+                                onDismissRequest = { showMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("New Chat") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.EditNote,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    onClick = {
+                                        showMenu = false
+                                        editingMessageIndex = null
+                                        messageInput = ""
+                                        viewModel.startNewChat()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Clear Chat") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    onClick = {
+                                        showMenu = false
+                                        editingMessageIndex = null
+                                        messageInput = ""
+                                        viewModel.clearChatHistory(
+                                            userId = resolvedUserId,
+                                            email = resolvedEmail.ifBlank { null }
+                                        )
+                                    }
+                                )
                             }
                         }
                     }
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                // Scrollable Chat Content Area
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(scrollState)
+                ) {
 
                 if (uiState.messages.isEmpty() && !uiState.isLoadingMessages && !uiState.isAiThinking) {
-                    Spacer(modifier = Modifier.height(36.dp))
+                    Spacer(modifier = Modifier.height(20.dp))
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(20.dp),
@@ -414,7 +466,7 @@ fun AiChatScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 20.dp, vertical = 22.dp),
+                                .padding(horizontal = 20.dp, vertical = 20.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Icon(
@@ -441,6 +493,7 @@ fun AiChatScreen(
                             )
                         }
                     }
+
                     Spacer(modifier = Modifier.height(16.dp))
                 }
 
@@ -747,6 +800,7 @@ fun AiChatScreen(
 @Composable
 private fun ChatSessionsDrawerContent(
     sessions: List<AiChatSessionDto>,
+    sessionSearchTexts: Map<Int, String> = emptyMap(),
     currentSessionId: Int?,
     isLoading: Boolean,
     isDark: Boolean = false,
@@ -755,6 +809,15 @@ private fun ChatSessionsDrawerContent(
     onDeleteSession: (Int) -> Unit,
     onCloseDrawer: () -> Unit
 ) {
+    var searchQuery by remember { mutableStateOf("") }
+    val filteredSessions = remember(sessions, sessionSearchTexts, searchQuery) {
+        AiChatLocalStore.filterSessionsByQuery(
+            sessions = sessions,
+            messageTextsBySessionId = sessionSearchTexts,
+            query = searchQuery
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -773,7 +836,7 @@ private fun ChatSessionsDrawerContent(
                     imageVector = Icons.Rounded.ChatBubbleOutline,
                     contentDescription = null,
                     modifier = Modifier.size(20.dp),
-                    tint = VitalTealDark
+                    tint = if (isDark) CarbonDarkAccent else VitalTealDark
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
@@ -796,27 +859,79 @@ private fun ChatSessionsDrawerContent(
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
-        // Prominent "+ New Chat" Button
+        // Drawer Search Bar ("Search chats...")
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = {
+                Text(
+                    text = "Search chats...",
+                    fontSize = 13.sp,
+                    color = if (isDark) CarbonDarkTextSecondary else Color(0xFF9CA3AF)
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = if (isDark) CarbonDarkTextSecondary else Color(0xFF6B7280)
+                )
+            },
+            trailingIcon = {
+                if (searchQuery.isNotEmpty()) {
+                    IconButton(
+                        onClick = { searchQuery = "" },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Clear search",
+                            modifier = Modifier.size(16.dp),
+                            tint = if (isDark) CarbonDarkTextSecondary else Color(0xFF6B7280)
+                        )
+                    }
+                }
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = if (isDark) CarbonDarkSurfaceVariant else Color.White,
+                unfocusedContainerColor = if (isDark) CarbonDarkSurfaceVariant else Color.White,
+                focusedTextColor = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827),
+                unfocusedTextColor = if (isDark) CarbonDarkTextPrimary else Color(0xFF111827),
+                focusedBorderColor = if (isDark) CarbonDarkAccent else VitalTealPrimary,
+                unfocusedBorderColor = if (isDark) CarbonDarkBorder else Color(0xFFE5E7EB)
+            )
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // Prominent "New Chat" Button
         Button(
-            onClick = onNewChatClick,
+            onClick = {
+                searchQuery = ""
+                onNewChatClick()
+            },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(48.dp),
+                .height(46.dp),
             shape = RoundedCornerShape(14.dp),
             colors = ButtonDefaults.buttonColors(containerColor = if (isDark) CarbonDarkAccent else VitalTealDark)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    imageVector = Icons.Rounded.Edit,
+                    imageVector = Icons.Rounded.Add,
                     contentDescription = null,
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(18.dp),
                     tint = Color.White
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "+ New Chat",
+                    text = "New Chat",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.White
@@ -824,10 +939,10 @@ private fun ChatSessionsDrawerContent(
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         Text(
-            text = "Past Conversations",
+            text = "Chat History",
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             color = if (isDark) CarbonDarkTextSecondary else Color(0xFF6B7280)
@@ -857,18 +972,50 @@ private fun ChatSessionsDrawerContent(
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(
-                        imageVector = Icons.Rounded.Assignment,
+                        imageVector = Icons.Rounded.ChatBubbleOutline,
                         contentDescription = null,
-                        modifier = Modifier.size(36.dp),
+                        modifier = Modifier.size(34.dp),
                         tint = Color(0xFF9CA3AF)
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "No saved conversations yet.\nTap '+ New Chat' to begin!",
+                        text = "No saved conversations yet.\nTap 'New Chat' to begin!",
                         fontSize = 13.sp,
                         color = if (isDark) CarbonDarkTextSecondary else Color(0xFF9CA3AF),
                         textAlign = TextAlign.Center
                     )
+                }
+            }
+        } else if (filteredSessions.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        imageVector = Icons.Rounded.SearchOff,
+                        contentDescription = null,
+                        modifier = Modifier.size(34.dp),
+                        tint = Color(0xFF9CA3AF)
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "No chats matching \"${searchQuery.trim()}\"",
+                        fontSize = 13.sp,
+                        color = if (isDark) CarbonDarkTextSecondary else Color(0xFF6B7280),
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    TextButton(onClick = { searchQuery = "" }) {
+                        Text(
+                            text = "Clear search",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isDark) CarbonDarkAccent else VitalTealDark
+                        )
+                    }
                 }
             }
         } else {
@@ -878,7 +1025,7 @@ private fun ChatSessionsDrawerContent(
                     .weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(sessions, key = { it.id }) { sess ->
+                items(filteredSessions, key = { it.id }) { sess ->
                     val isSelected = (sess.id == currentSessionId)
                     Card(
                         modifier = Modifier
@@ -900,7 +1047,7 @@ private fun ChatSessionsDrawerContent(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = sess.title,
+                                    text = sess.title.ifBlank { "New Chat" },
                                     fontSize = 13.sp,
                                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                                     color = if (isSelected) (if (isDark) Color(0xFFC084FC) else Color(0xFF7C3AED)) else (if (isDark) CarbonDarkTextPrimary else Color(0xFF1F2937)),
@@ -908,7 +1055,9 @@ private fun ChatSessionsDrawerContent(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(modifier = Modifier.height(2.dp))
-                                val timeDisplay = sess.updatedAt.takeIf { it.isNotBlank() }?.take(16) ?: ""
+                                val timeDisplay = AiChatLocalStore.formatSessionTimestampDisplay(
+                                    sess.updatedAt.ifBlank { sess.createdAt }
+                                )
                                 val msgCountStr = if (sess.messageCount > 0) "${sess.messageCount} msgs" else ""
                                 val metaText = listOf(timeDisplay, msgCountStr).filter { it.isNotBlank() }.joinToString(" • ")
                                 if (metaText.isNotBlank()) {

@@ -8,6 +8,7 @@ import com.simats.vitalsync.data.model.ai.OllamaChatMessageDto
 import com.simats.vitalsync.data.model.profile.WeeklyReportDto
 import com.simats.vitalsync.data.repository.HealthDataRepository
 import com.simats.vitalsync.data.sensor.StepSensorManager
+import com.simats.vitalsync.ui.ai.AiChatAssistantRules
 import com.simats.vitalsync.ui.ai.ChatMessage
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -39,6 +40,7 @@ object LiveUserContextBuilder {
 You are VitalSync AI, a precise health, fitness, and nutrition coach.
 - RESPONSE LENGTH: Match answer length to the question. For short/direct questions (single food check, vitals check, personal info lookup, yes/no, or follow-up), reply in 2-4 concise sentences or max 3 short bullet points with no filler. For detailed breakdown requests (multi-item meals, workout routines, full daily summary), output a clean structured breakdown with exact numbers and totals.
 - BRANDING: Refer to yourself only as VitalSync AI. Never output internal model names or system tags.
+- FALLBACK FOR UNSUPPORTED / UNKNOWN REQUESTS: Whenever you cannot answer a request reliably, lack required context/capability, or receive an unknown out-of-scope topic, reply with the exact sentence: Sorry I can't assist with you
 - VITALS & WELLNESS ASSESSMENTS: For HR, SpO2, Hydration, and Sleep queries, always report: (1) exact reading + timestamp from snapshot (or state clearly if no reading is logged yet), (2) status rating (**Good**, **Moderate / Fair**, or **Poor / Low**), and (3) a brief 1-2 sentence actionable tip.
   Thresholds: Resting HR 60-100 bpm = Good, 50-59 or 101-110 = Moderate/Fair, <50 or >110 = Poor/Low; SpO2 95-100% = Good, 90-94% = Moderate/Fair, <90% = Poor/Low; Hydration >=75% target = Good, 40-74% = Moderate/Fair, <40% = Poor/Low; Sleep 7-9h = Good, 6-6.9h = Moderate/Fair, <6h = Poor/Low.
 """
@@ -173,6 +175,7 @@ You are VitalSync AI, a precise health, fitness, and nutrition coach.
             .filter {
                 it.text.isNotBlank() &&
                     !it.text.startsWith("Unable to reach VitalSync AI", ignoreCase = true) &&
+                    !it.text.equals(AiChatAssistantRules.FALLBACK_CANNOT_ASSIST, ignoreCase = true) &&
                     !it.text.equals("Generation stopped.", ignoreCase = true)
             }
             .takeLast(MAX_HISTORY_MESSAGES)

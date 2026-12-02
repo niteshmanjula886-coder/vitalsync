@@ -18,6 +18,7 @@ import com.simats.vitalsync.data.model.profile.WeeklyReportDto
 import com.simats.vitalsync.data.network.ApiConstants
 import com.simats.vitalsync.data.network.AiApiService
 import com.simats.vitalsync.data.network.RetrofitClient
+import com.simats.vitalsync.ui.ai.AiChatAssistantRules
 import com.simats.vitalsync.ui.ai.ChatMessage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -136,6 +137,7 @@ class AiRepository(
                     .filter {
                         it.text.isNotBlank() &&
                             !it.text.startsWith("Unable to reach VitalSync AI", ignoreCase = true) &&
+                            !it.text.equals(AiChatAssistantRules.FALLBACK_CANNOT_ASSIST, ignoreCase = true) &&
                             !it.text.equals("Generation stopped.", ignoreCase = true)
                     }
                     .takeLast(10)

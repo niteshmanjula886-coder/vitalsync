@@ -1,10 +1,11 @@
 package com.simats.vitalsync.ui.gym
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -132,21 +133,20 @@ fun WeeklyNutritionMealTrendSection(
 
     // Calculate sensible Y-axis scale so extreme spike days never squash normal target days
     val maxChartValue = remember(calendarDays, selectedMetric, currentTarget, activeCalTarget, activeProtTarget, activeCarbTarget, activeFatTarget) {
-        if (selectedMetric == NutritionTrendMetric.OVERALL) {
-            115f
-        } else {
-            val highestLogged = calendarDays.maxOfOrNull { day ->
-                when (selectedMetric) {
-                    NutritionTrendMetric.CALORIES -> day.calories.toFloat()
-                    NutritionTrendMetric.PROTEIN -> day.proteinG
-                    NutritionTrendMetric.CARBS -> day.carbsG
-                    NutritionTrendMetric.FATS -> day.fatsG
-                    NutritionTrendMetric.OVERALL -> 100f
-                }
-            } ?: 0f
-            val safeTarget = currentTarget.coerceAtLeast(10f)
-            maxOf(safeTarget * 1.5f, minOf(highestLogged * 1.05f, safeTarget * 2.0f), 10f)
+        val values = calendarDays.map { day ->
+            when (selectedMetric) {
+                NutritionTrendMetric.CALORIES -> day.calories.toFloat()
+                NutritionTrendMetric.PROTEIN -> day.proteinG
+                NutritionTrendMetric.CARBS -> day.carbsG
+                NutritionTrendMetric.FATS -> day.fatsG
+                NutritionTrendMetric.OVERALL -> calculateDayAdherence(day, activeCalTarget, activeProtTarget, activeCarbTarget, activeFatTarget)
+            }
         }
+        computeWeeklyMealChartCeiling(
+            values = values,
+            targetValue = currentTarget,
+            isOverallPercent = (selectedMetric == NutritionTrendMetric.OVERALL)
+        )
     }
 
     // Weekly calculations
@@ -355,149 +355,201 @@ fun WeeklyNutritionMealTrendSection(
             // -----------------------------------------------------------------
             // 4. Interactive 7-Day Bar Chart with Target Reference Line
             // -----------------------------------------------------------------
-            val targetLineRatio = (currentTarget / maxChartValue).coerceIn(0.1f, 0.92f)
-            val chartHeight = 200.dp
-            val labelSectionHeight = 48.dp
+            val targetLineRatio = (currentTarget / maxChartValue).coerceIn(0.12f, 0.90f)
+            val barPlotHeight = 180.dp
+            val outlineColor = MaterialTheme.colorScheme.outlineVariant
+            val targetLineColor = VitalPrimaryMint.copy(alpha = 0.72f)
+            val emptyDayIndicatorColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.28f)
+            val selectedDayBg = VitalPrimaryMint.copy(alpha = 0.14f)
+            val selectedDayBorder = VitalPrimaryMint.copy(alpha = 0.55f)
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(chartHeight)
-            ) {
-                // Background Target Reference Dashed Line & Clean Baseline Canvas
-                val outlineColor = MaterialTheme.colorScheme.outlineVariant
-                val targetLineColor = VitalPrimaryMint.copy(alpha = 0.55f)
-                Canvas(
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Bar Plot Area (dedicated height so X-axis labels never crowd or clip)
+                Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .padding(bottom = labelSectionHeight) // Matches day label area exactly
+                        .fillMaxWidth()
+                        .height(barPlotHeight)
                 ) {
-                    val targetY = size.height * (1f - targetLineRatio)
-                    drawLine(
-                        color = targetLineColor,
-                        start = Offset(0f, targetY),
-                        end = Offset(size.width, targetY),
-                        strokeWidth = 1.5.dp.toPx(),
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
-                    )
-                    // Clean baseline right above the day labels
-                    drawLine(
-                        color = outlineColor,
-                        start = Offset(0f, size.height - 0.5.dp.toPx()),
-                        end = Offset(size.width, size.height - 0.5.dp.toPx()),
-                        strokeWidth = 1.dp.toPx()
-                    )
+                    // Ceiling Guide, Dashed Target Line, and Clean Baseline
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawLine(
+                            color = outlineColor.copy(alpha = 0.35f),
+                            start = Offset(0f, 0.5.dp.toPx()),
+                            end = Offset(size.width, 0.5.dp.toPx()),
+                            strokeWidth = 0.75.dp.toPx()
+                        )
+                        val targetY = size.height * (1f - targetLineRatio)
+                        drawLine(
+                            color = targetLineColor,
+                            start = Offset(0f, targetY),
+                            end = Offset(size.width, targetY),
+                            strokeWidth = 1.5.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
+                        )
+                        drawLine(
+                            color = outlineColor.copy(alpha = 0.9f),
+                            start = Offset(0f, size.height - 0.5.dp.toPx()),
+                            end = Offset(size.width, size.height - 0.5.dp.toPx()),
+                            strokeWidth = 1.dp.toPx()
+                        )
+                    }
+
+                    // 7 Spaced Day Bar Columns
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        calendarDays.forEach { day ->
+                            val isDaySelected = (day.date == selectedDay.date)
+                            val dayVal = when (selectedMetric) {
+                                NutritionTrendMetric.CALORIES -> day.calories.toFloat()
+                                NutritionTrendMetric.PROTEIN -> day.proteinG
+                                NutritionTrendMetric.CARBS -> day.carbsG
+                                NutritionTrendMetric.FATS -> day.fatsG
+                                NutritionTrendMetric.OVERALL -> calculateDayAdherence(day, activeCalTarget, activeProtTarget, activeCarbTarget, activeFatTarget)
+                            }
+
+                            val hasIntake = dayVal > 0f
+                            val rawRatio = if (hasIntake && maxChartValue > 0f) {
+                                (dayVal / maxChartValue).coerceIn(0.06f, 1f)
+                            } else {
+                                0f
+                            }
+                            val animatedRatio by animateFloatAsState(
+                                targetValue = rawRatio,
+                                animationSpec = tween(durationMillis = 380, easing = FastOutSlowInEasing),
+                                label = "barHeightRatio_${day.date}"
+                            )
+
+                            val targetBarColor = when {
+                                !hasIntake -> emptyDayIndicatorColor
+                                selectedMetric == NutritionTrendMetric.OVERALL -> when {
+                                    dayVal >= 80f -> VitalPrimaryMint
+                                    dayVal >= 55f -> Color(0xFFD97706)
+                                    else -> Color(0xFFE11D48)
+                                }
+                                kotlin.math.abs(dayVal - currentTarget) <= (currentTarget * 0.15f) -> VitalPrimaryMint
+                                dayVal > currentTarget -> Color(0xFFE11D48)
+                                else -> Color(0xFFD97706)
+                            }
+                            val animatedBarColor by animateColorAsState(
+                                targetValue = targetBarColor,
+                                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                                label = "barColor_${day.date}"
+                            )
+
+                            val barShape = RoundedCornerShape(
+                                topStart = 8.dp,
+                                topEnd = 8.dp,
+                                bottomStart = 0.dp,
+                                bottomEnd = 0.dp
+                            )
+
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clickable { viewModel.selectWeeklyTrendDate(day.date) },
+                                contentAlignment = Alignment.BottomCenter
+                            ) {
+                                if (!hasIntake && animatedRatio <= 0.01f) {
+                                    // Subtle baseline indicator for days with zero logged intake
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(0.56f)
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
+                                            .background(emptyDayIndicatorColor)
+                                    )
+                                } else {
+                                    val barFraction = animatedRatio.coerceIn(0.05f, 1f)
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(0.58f)
+                                            .fillMaxHeight(barFraction)
+                                            .clip(barShape)
+                                            .background(animatedBarColor)
+                                            .then(
+                                                if (isDaySelected) {
+                                                    Modifier.border(
+                                                        width = 1.5.dp,
+                                                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.85f),
+                                                        shape = barShape
+                                                    )
+                                                } else {
+                                                    Modifier
+                                                }
+                                            )
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
-                // 7 Days Uniform Columns
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Unclipped X-Axis Labels Row (Weekday + Date Number cleanly spaced below baseline)
                 Row(
-                    modifier = Modifier.fillMaxSize(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.Bottom
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 2.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     calendarDays.forEach { day ->
                         val isDaySelected = (day.date == selectedDay.date)
-                        val dayVal = when (selectedMetric) {
-                            NutritionTrendMetric.CALORIES -> day.calories.toFloat()
-                            NutritionTrendMetric.PROTEIN -> day.proteinG
-                            NutritionTrendMetric.CARBS -> day.carbsG
-                            NutritionTrendMetric.FATS -> day.fatsG
-                            NutritionTrendMetric.OVERALL -> calculateDayAdherence(day, activeCalTarget, activeProtTarget, activeCarbTarget, activeFatTarget)
-                        }
-
-                        // Bar height ratio relative to scaled maxChartValue
-                        val rawRatio = if (maxChartValue > 0f) (dayVal / maxChartValue).coerceIn(0f, 1f) else 0f
-                        val animatedRatio by animateFloatAsState(
-                            targetValue = rawRatio,
-                            animationSpec = spring(stiffness = Spring.StiffnessLow),
-                            label = "barHeightRatio"
-                        )
-
-                        // Status Color (subtle dark placeholder track for 0 logged intake)
-                        val barColor = when {
-                            dayVal <= 0f -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.22f)
-                            selectedMetric == NutritionTrendMetric.OVERALL -> when {
-                                dayVal >= 80f -> VitalPrimaryMint
-                                dayVal >= 55f -> Color(0xFFD97706)
-                                else -> Color(0xFFE11D48)
-                            }
-                            kotlin.math.abs(dayVal - currentTarget) <= (currentTarget * 0.15f) -> VitalPrimaryMint
-                            dayVal > currentTarget -> Color(0xFFE11D48) // Over target (Rose red)
-                            else -> Color(0xFFD97706) // Under target (Amber orange)
-                        }
-
-                        val barShape = RoundedCornerShape(
-                            topStart = 8.dp,
-                            topEnd = 8.dp,
-                            bottomStart = 2.dp,
-                            bottomEnd = 2.dp
-                        )
+                        val weekdayLabel = day.dayShort.take(3)
+                        val dayNumberLabel = extractDayNumberLabel(day.date, day.dateFormatted)
 
                         Column(
                             modifier = Modifier
                                 .weight(1f)
-                                .fillMaxHeight()
-                                .clickable { viewModel.selectWeeklyTrendDate(day.date) },
+                                .clip(RoundedCornerShape(10.dp))
+                                .then(
+                                    if (isDaySelected) {
+                                        Modifier
+                                            .background(selectedDayBg)
+                                            .border(1.dp, selectedDayBorder, RoundedCornerShape(10.dp))
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .clickable { viewModel.selectWeeklyTrendDate(day.date) }
+                                .padding(vertical = 6.dp, horizontal = 2.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Bottom
+                            verticalArrangement = Arrangement.Center
                         ) {
-                            // Uniform-width Bar Pill with minimum height fraction for 0-intake days (No BoxWithConstraints subcomposition)
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth(),
-                                contentAlignment = Alignment.BottomCenter
-                            ) {
-                                val barFraction = if (dayVal <= 0f) 0.04f else animatedRatio.coerceIn(0.04f, 1f)
-
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth(0.62f)
-                                        .fillMaxHeight(barFraction)
-                                        .clip(barShape)
-                                        .background(barColor)
-                                        .then(
-                                            if (isDaySelected) Modifier.border(
-                                                width = 1.5.dp,
-                                                color = MaterialTheme.colorScheme.onBackground,
-                                                shape = barShape
-                                            ) else Modifier
-                                        )
-                                )
-                            }
-
-                            // Aligned Day Labels below the baseline with ample breathing room (no clipping)
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(labelSectionHeight)
-                                    .padding(top = 4.dp, bottom = 4.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
-                            ) {
-                                Text(
-                                    text = day.dayShort.take(3),
-                                    fontSize = 11.sp,
-                                    fontWeight = if (isDaySelected || day.isToday) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (isDaySelected) MaterialTheme.colorScheme.onBackground
-                                            else if (day.isToday) VitalPrimaryMint
-                                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                val dayNum = day.date.takeLast(2)
-                                Text(
-                                    text = dayNum,
-                                    fontSize = 10.sp,
-                                    fontWeight = if (isDaySelected || day.isToday) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (isDaySelected) MaterialTheme.colorScheme.onBackground
-                                            else if (day.isToday) VitalPrimaryMint
-                                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
+                            Text(
+                                text = weekdayLabel,
+                                fontSize = 11.sp,
+                                fontWeight = if (isDaySelected || day.isToday) FontWeight.Bold else FontWeight.Medium,
+                                color = when {
+                                    isDaySelected -> MaterialTheme.colorScheme.onBackground
+                                    day.isToday -> VitalPrimaryMint
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = dayNumberLabel,
+                                fontSize = 11.sp,
+                                fontWeight = if (isDaySelected || day.isToday) FontWeight.Bold else FontWeight.Medium,
+                                color = when {
+                                    isDaySelected -> VitalPrimaryMint
+                                    day.isToday -> VitalPrimaryMint
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                                textAlign = TextAlign.Center
+                            )
                         }
                     }
                 }
@@ -844,4 +896,30 @@ private fun calculateDayAdherence(
 
     val adherence = (calScore * 0.40f + protScore * 0.30f + carbScore * 0.15f + fatScore * 0.15f) * 100f
     return adherence.coerceIn(0f, 100f)
+}
+
+internal fun computeWeeklyMealChartCeiling(
+    values: List<Float>,
+    targetValue: Float,
+    isOverallPercent: Boolean
+): Float {
+    if (isOverallPercent) return 112f
+    val safeTarget = targetValue.coerceAtLeast(10f)
+    val highestLogged = values.maxOrNull()?.coerceAtLeast(0f) ?: 0f
+    val baselineCeiling = safeTarget * 1.45f
+    val maxSpikeCeiling = safeTarget * 1.85f
+    return if (highestLogged <= baselineCeiling * 0.92f) {
+        baselineCeiling
+    } else {
+        minOf(highestLogged * 1.08f, maxSpikeCeiling).coerceAtLeast(baselineCeiling)
+    }
+}
+
+internal fun extractDayNumberLabel(date: String, dateFormatted: String): String {
+    val trimmed = date.trim()
+    val isoMatch = Regex("""\d{4}-\d{2}-(\d{2})$""").find(trimmed)
+    if (isoMatch != null) return isoMatch.groupValues[1]
+    val digits = dateFormatted.filter { it.isDigit() }
+    if (digits.isNotEmpty()) return digits.padStart(2, '0').takeLast(2)
+    return trimmed.takeLast(2)
 }

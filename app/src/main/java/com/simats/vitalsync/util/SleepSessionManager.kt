@@ -14,6 +14,7 @@ import com.simats.vitalsync.data.model.vitals.LogSleepRequest
 import com.simats.vitalsync.data.network.RetrofitClient
 import com.simats.vitalsync.ui.theme.SleepColorStandards
 import com.simats.vitalsync.ui.vitals.SleepActivity
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -159,6 +160,32 @@ class SleepSessionManager private constructor(private val appContext: Context) {
 
         // Update active session checkpoint timestamp immediately
         checkpointActiveSession(appContext)
+    }
+
+    @Synchronized
+    fun deleteSessionAudioEvent(eventId: String) {
+        val removedEvents = (_currentSessionAudioEvents.value + _savedAudioEvents.value)
+            .filter { it.id == eventId }
+
+        val updatedActive = _currentSessionAudioEvents.value.filterNot { it.id == eventId }
+        if (updatedActive.size != _currentSessionAudioEvents.value.size) {
+            _currentSessionAudioEvents.value = updatedActive
+            saveAudioEventsToPrefs("key_active_audio_events", updatedActive, commitSync = true)
+        }
+
+        val updatedSaved = _savedAudioEvents.value.filterNot { it.id == eventId }
+        if (updatedSaved.size != _savedAudioEvents.value.size) {
+            _savedAudioEvents.value = updatedSaved
+            saveAudioEventsToPrefs("key_saved_audio_events", updatedSaved, commitSync = true)
+        }
+
+        removedEvents
+            .map { it.clipFilePath }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .forEach { path ->
+                runCatching { File(path).delete() }
+            }
     }
 
     /**
