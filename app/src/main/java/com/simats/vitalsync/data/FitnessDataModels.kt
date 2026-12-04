@@ -65,7 +65,8 @@ data class FoodItem(
     val proteinGrams: Float,
     val carbsGrams: Float,
     val fatGrams: Float,
-    val isCustom: Boolean = false
+    val isCustom: Boolean = false,
+    val source: String = "IFCT"
 )
 
 enum class MealCategory(val displayName: String, val icon: String = "") {

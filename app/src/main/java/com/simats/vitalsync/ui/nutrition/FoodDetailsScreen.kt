@@ -52,6 +52,8 @@ import com.simats.vitalsync.data.FoodCategory
 import com.simats.vitalsync.data.FoodItem
 import com.simats.vitalsync.data.MealCategory
 import com.simats.vitalsync.data.MealEntry
+import com.simats.vitalsync.data.nutrition.IfctUsdaNutritionEngine
+import com.simats.vitalsync.data.nutrition.NutritionSource
 import com.simats.vitalsync.ui.nutrition.viewmodel.LogMealUiState
 import com.simats.vitalsync.ui.nutrition.viewmodel.NutritionViewModel
 import com.simats.vitalsync.ui.theme.VitalTealDark
@@ -72,13 +74,20 @@ fun FoodDetailsScreen(
 ) {
     val logMealState by viewModel?.logMealState?.collectAsState() ?: remember { mutableStateOf(LogMealUiState()) }
 
-    var quantityMultiplier by remember { mutableFloatStateOf(1.0f) }
+    val initialMultiplier = remember(foodItem.id) {
+        viewModel?.consumePendingPortionMultiplier(foodItem.id)?.coerceIn(0.1f, 50f) ?: 1.0f
+    }
+    var quantityMultiplier by remember(foodItem.id) { mutableFloatStateOf(initialMultiplier) }
     var selectedMealCategory by remember { mutableStateOf(initialMealCategory) }
 
-    val calculatedCalories = (foodItem.calories * quantityMultiplier).toInt()
-    val calculatedProtein = (foodItem.proteinGrams * quantityMultiplier)
-    val calculatedCarbs = (foodItem.carbsGrams * quantityMultiplier)
-    val calculatedFat = (foodItem.fatGrams * quantityMultiplier)
+    val safeMultiplier = if (quantityMultiplier.isFinite() && quantityMultiplier > 0f) quantityMultiplier else 1.0f
+    val calculatedCalories = (foodItem.calories.coerceAtLeast(0) * safeMultiplier).toInt()
+    val calculatedProtein = (foodItem.proteinGrams.coerceAtLeast(0f) * safeMultiplier)
+    val calculatedCarbs = (foodItem.carbsGrams.coerceAtLeast(0f) * safeMultiplier)
+    val calculatedFat = (foodItem.fatGrams.coerceAtLeast(0f) * safeMultiplier)
+    val resolvedSource = remember(foodItem) {
+        IfctUsdaNutritionEngine.inferSource(foodItem.name, foodItem.isCustom, foodItem.source)
+    }
 
     Column(
         modifier = modifier
@@ -157,7 +166,28 @@ fun FoodDetailsScreen(
                     color = Color(0xFF6B7280)
                 )
 
-                Spacer(modifier = Modifier.width(10.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+
+                val (srcBg, srcFg) = when (resolvedSource) {
+                    NutritionSource.IFCT -> Color(0xFFE8F6F0) to Color(0xFF0F9F7A)
+                    NutritionSource.CUSTOM -> Color(0xFFF3E8FF) to Color(0xFF7C3AED)
+                    else -> Color(0xFFE0F2FE) to Color(0xFF0284C7)
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(srcBg)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = resolvedSource,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = srcFg
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
 
                 Text(
                     text = "· 1 serving = ${foodItem.servingUnit}",

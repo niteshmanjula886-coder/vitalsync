@@ -54,6 +54,8 @@ import androidx.compose.ui.unit.sp
 import com.simats.vitalsync.data.FoodCategory
 import com.simats.vitalsync.data.FoodItem
 import com.simats.vitalsync.data.MealCategory
+import com.simats.vitalsync.data.nutrition.IfctUsdaNutritionEngine
+import com.simats.vitalsync.data.nutrition.NutritionSource
 import com.simats.vitalsync.ui.nutrition.viewmodel.FoodsUiState
 import com.simats.vitalsync.ui.nutrition.viewmodel.NutritionViewModel
 import com.simats.vitalsync.ui.theme.VitalTealDark
@@ -80,23 +82,28 @@ fun FoodSearchScreen(
         viewModel?.loadFoods(userEmail)
     }
 
-    val currentFoodDatabase = if (viewModel != null && foodsState.foods.isNotEmpty()) {
-        foodsState.foods.map { it.toFoodItem() }
-    } else {
-        foodDatabase
+    val currentFoodDatabase = remember(foodsState.foods, foodDatabase) {
+        val base = if (viewModel != null && foodsState.foods.isNotEmpty()) {
+            foodsState.foods.map { it.toFoodItem() } + foodDatabase
+        } else {
+            foodDatabase
+        }
+        IfctUsdaNutritionEngine.mergeWithDefaultCatalog(base)
     }
 
-    val filteredFoods = remember(searchQuery, selectedCategoryFilter, currentFoodDatabase) {
-        currentFoodDatabase.filter { food ->
-            val matchesQuery = food.name.contains(searchQuery, ignoreCase = true)
-            val matchesFilter = when (selectedCategoryFilter) {
+    val rankedMatches = remember(searchQuery, selectedCategoryFilter, currentFoodDatabase) {
+        IfctUsdaNutritionEngine.searchAndRankFoods(
+            rawQuery = searchQuery,
+            availableFoods = currentFoodDatabase
+        ).filter { match ->
+            val food = match.foodItem
+            when (selectedCategoryFilter) {
                 "High Protein" -> food.proteinGrams >= 10f
                 "Veg" -> food.category == FoodCategory.VEG
                 "Non-Veg" -> food.category == FoodCategory.NON_VEG
                 "Egg" -> food.category == FoodCategory.EGG
                 else -> true
             }
-            matchesQuery && matchesFilter
         }
     }
 
@@ -213,13 +220,55 @@ fun FoodSearchScreen(
                 }
             }
 
-            // Food Items List
-            filteredFoods.forEach { food ->
+            // Food Items List (IFCT-first + USDA fallback ranked with live portion scaling)
+            if (rankedMatches.isEmpty() && !foodsState.isLoading) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = "No matching IFCT or USDA foods found",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF111827)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Try a food name with optional quantity (e.g., \"2 idly\", \"150g paneer\") or add a custom food below.",
+                            fontSize = 12.sp,
+                            color = Color(0xFF6B7280)
+                        )
+                    }
+                }
+            }
+
+            rankedMatches.forEach { match ->
+                val food = match.foodItem
+                val scaled = match.scaled
+                val (sourceBg, sourceText) = when (scaled.source) {
+                    NutritionSource.IFCT -> Color(0xFFE8F6F0) to Color(0xFF0F9F7A)
+                    NutritionSource.CUSTOM -> Color(0xFFF3E8FF) to Color(0xFF7C3AED)
+                    else -> Color(0xFFE0F2FE) to Color(0xFF0284C7)
+                }
+
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(vertical = 5.dp)
-                        .clickable { onFoodSelected(food) },
+                        .clickable {
+                            viewModel?.setPendingPortionMultiplier(food.id, scaled.servingMultiplier)
+                            onFoodSelected(food)
+                        },
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = Color.White),
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
@@ -249,15 +298,35 @@ fun FoodSearchScreen(
                                     )
                             )
                             Spacer(modifier = Modifier.width(10.dp))
-                            Column {
+                            Column(modifier = Modifier.padding(end = 8.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = food.name,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF111827),
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(sourceBg)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = scaled.source,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = sourceText
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = food.name,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF111827)
-                                )
-                                Text(
-                                    text = "Per ${food.servingUnit} · ${food.calories} kcal · ${food.proteinGrams}g P",
+                                    text = "${scaled.portionSummary} · ${scaled.calories} kcal · ${scaled.proteinGrams}g P",
                                     fontSize = 12.sp,
                                     color = Color(0xFF6B7280)
                                 )

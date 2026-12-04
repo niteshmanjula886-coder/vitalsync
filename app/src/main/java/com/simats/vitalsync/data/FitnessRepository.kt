@@ -723,7 +723,9 @@ class FitnessRepository private constructor(context: Context) {
 
     fun getFoodDatabase(): List<FoodItem> {
         val customFoods = loadCustomFoodsFromPrefs()
-        return initialIndianFoodDatabase + customFoods
+        return com.simats.vitalsync.data.nutrition.IfctUsdaNutritionEngine.mergeWithDefaultCatalog(
+            initialIndianFoodDatabase + customFoods
+        )
     }
 
     fun addCustomFoodItem(foodItem: FoodItem) {
@@ -750,7 +752,8 @@ class FitnessRepository private constructor(context: Context) {
                         proteinGrams = obj.getDouble("proteinGrams").toFloat(),
                         carbsGrams = obj.getDouble("carbsGrams").toFloat(),
                         fatGrams = obj.getDouble("fatGrams").toFloat(),
-                        isCustom = obj.optBoolean("isCustom", false)
+                        isCustom = obj.optBoolean("isCustom", false),
+                        source = obj.optString("source", "CUSTOM")
                     )
                 )
             }
@@ -773,6 +776,7 @@ class FitnessRepository private constructor(context: Context) {
                 put("carbsGrams", f.carbsGrams)
                 put("fatGrams", f.fatGrams)
                 put("isCustom", f.isCustom)
+                put("source", f.source)
             }
             array.put(obj)
         }

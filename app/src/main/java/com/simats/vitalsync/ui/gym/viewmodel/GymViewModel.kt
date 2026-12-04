@@ -12,12 +12,15 @@ import com.simats.vitalsync.data.WorkoutSession
 import com.simats.vitalsync.data.WorkoutSet
 import com.simats.vitalsync.data.local.SessionManager
 import com.simats.vitalsync.data.model.gym.CreateExerciseRequest
+import com.simats.vitalsync.data.model.gym.GymNutritionLogDto
+import com.simats.vitalsync.data.model.gym.GymNutritionResponse
 import com.simats.vitalsync.data.model.gym.LogNutritionRequest
 import com.simats.vitalsync.data.model.gym.SaveGymWorkoutRequest
 import com.simats.vitalsync.data.model.gym.WorkoutExerciseDto
 import com.simats.vitalsync.data.model.gym.createDefaultWorkoutExercises
 import com.simats.vitalsync.data.model.gym.toSaveRequest
 import com.simats.vitalsync.data.network.ApiConstants
+import com.simats.vitalsync.data.nutrition.IfctUsdaNutritionEngine
 import com.simats.vitalsync.data.repository.GymRepository
 import com.simats.vitalsync.data.repository.Resource
 import kotlinx.coroutines.Job
@@ -732,6 +735,61 @@ class GymViewModel(
         val prot = state.manualProteinInput.trim().toFloatOrNull()
         val carb = state.manualCarbsInput.trim().toFloatOrNull()
         val fat = state.manualFatsInput.trim().toFloatOrNull()
+        val localAnalysis = if (!saveManually) IfctUsdaNutritionEngine.analyzeMultiItemMeal(desc) else null
+
+        fun applyOfflineNutritionFallback(errorMsg: String?) {
+            if (localAnalysis != null && localAnalysis.matchedCount > 0 && localAnalysis.calories >= 0) {
+                val nowTime = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
+                val offlineEntry = GymNutritionLogDto(
+                    id = -(System.currentTimeMillis() % Int.MAX_VALUE).toInt().coerceAtLeast(1),
+                    mealType = state.selectedMealType,
+                    foodDescription = desc,
+                    calories = cal ?: localAnalysis.calories,
+                    proteinG = prot ?: localAnalysis.proteinGrams,
+                    carbsG = carb ?: localAnalysis.carbsGrams,
+                    fatsG = fat ?: localAnalysis.fatGrams,
+                    aiFeedback = "Calculated offline via ${localAnalysis.primarySource}: ${localAnalysis.breakdownLabel}",
+                    source = localAnalysis.primarySource,
+                    timeFormatted = nowTime
+                )
+                _uiState.update { cur ->
+                    val existing = cur.todayNutrition ?: GymNutritionResponse(
+                        success = true,
+                        date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()),
+                        targetCalories = cur.activeCaloriesTarget,
+                        targetProtein = cur.activeProteinTargetG,
+                        targetCarbs = cur.activeCarbsTargetG,
+                        targetFats = cur.activeFatsTargetG
+                    )
+                    val updatedMeals = listOf(offlineEntry) + existing.meals
+                    cur.copy(
+                        isAnalyzingNutrition = false,
+                        foodDescriptionInput = "",
+                        manualCaloriesInput = "",
+                        manualProteinInput = "",
+                        manualCarbsInput = "",
+                        manualFatsInput = "",
+                        todayNutrition = existing.copy(
+                            totalCalories = updatedMeals.sumOf { it.calories },
+                            totalProtein = updatedMeals.sumOf { it.proteinG.toDouble() }.toFloat(),
+                            totalCarbs = updatedMeals.sumOf { it.carbsG.toDouble() }.toFloat(),
+                            totalFats = updatedMeals.sumOf { it.fatsG.toDouble() }.toFloat(),
+                            meals = updatedMeals
+                        ),
+                        nutritionSuccessMessage = "Logged locally (${localAnalysis.primarySource})",
+                        nutritionErrorMessage = null
+                    )
+                }
+                onSuccess?.invoke()
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isAnalyzingNutrition = false,
+                        nutritionErrorMessage = errorMsg ?: "Failed to log meal."
+                    )
+                }
+            }
+        }
 
         viewModelScope.launch {
             _uiState.update {
@@ -779,23 +837,13 @@ class GymViewModel(
                                 onSuccess?.invoke()
                             }
                             is Resource.Error -> {
-                                _uiState.update {
-                                    it.copy(
-                                        isAnalyzingNutrition = false,
-                                        nutritionErrorMessage = res.message ?: "Failed to log meal."
-                                    )
-                                }
+                                applyOfflineNutritionFallback(res.message)
                             }
                         }
                     }
                 }
             } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        isAnalyzingNutrition = false,
-                        nutritionErrorMessage = ApiConstants.resolveNetworkErrorMessage(e)
-                    )
-                }
+                applyOfflineNutritionFallback(ApiConstants.resolveNetworkErrorMessage(e))
             } finally {
                 _uiState.update { it.copy(isAnalyzingNutrition = false) }
             }

@@ -8,6 +8,7 @@ import com.simats.vitalsync.data.FoodItem
 import com.simats.vitalsync.data.MealCategory
 import com.simats.vitalsync.data.MealEntry
 import com.simats.vitalsync.data.NutritionGoal
+import com.simats.vitalsync.data.nutrition.IfctUsdaNutritionEngine
 
 // ==========================================
 // FOOD ITEMS MODELS
@@ -31,7 +32,8 @@ data class FoodItemDto(
     @SerializedName("proteinGrams") val proteinGrams: Float = 0f,
     @SerializedName("carbsGrams") val carbsGrams: Float = 0f,
     @SerializedName("fatGrams") val fatGrams: Float = 0f,
-    @SerializedName("isCustom") val isCustom: Boolean = false
+    @SerializedName("isCustom") val isCustom: Boolean = false,
+    @SerializedName("source") val source: String? = null
 ) {
     fun toFoodItem(): FoodItem {
         val cat = try {
@@ -39,6 +41,7 @@ data class FoodItemDto(
         } catch (_: Exception) {
             FoodCategory.VEG
         }
+        val resolvedSource = IfctUsdaNutritionEngine.inferSource(name, isCustom, source)
         return FoodItem(
             id = id,
             name = name,
@@ -49,7 +52,8 @@ data class FoodItemDto(
             proteinGrams = proteinGrams,
             carbsGrams = carbsGrams,
             fatGrams = fatGrams,
-            isCustom = isCustom
+            isCustom = isCustom,
+            source = resolvedSource
         )
     }
 }

@@ -230,6 +230,7 @@ data class GymNutritionLogDto(
     @SerializedName("carbs_g") val carbsG: Float = 0f,
     @SerializedName("fats_g") val fatsG: Float = 0f,
     @SerializedName("ai_feedback") val aiFeedback: String = "",
+    @SerializedName("source") val source: String = "",
     @SerializedName("created_at") val createdAt: String = "",
     @SerializedName("time_formatted") val timeFormatted: String = ""
 )

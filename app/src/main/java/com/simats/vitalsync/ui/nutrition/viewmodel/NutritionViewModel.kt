@@ -36,6 +36,25 @@ class NutritionViewModel(
     private val _logMealState = MutableStateFlow(LogMealUiState())
     val logMealState: StateFlow<LogMealUiState> = _logMealState.asStateFlow()
 
+    private var pendingPortionFoodId: String? = null
+    private var pendingPortionMultiplier: Float = 1.0f
+
+    fun setPendingPortionMultiplier(foodId: String, multiplier: Float) {
+        pendingPortionFoodId = foodId
+        pendingPortionMultiplier = multiplier.coerceIn(0.1f, 50f)
+    }
+
+    fun consumePendingPortionMultiplier(foodId: String): Float {
+        return if (pendingPortionFoodId == foodId) {
+            val valOut = pendingPortionMultiplier
+            pendingPortionFoodId = null
+            pendingPortionMultiplier = 1.0f
+            valOut
+        } else {
+            1.0f
+        }
+    }
+
     fun loadFoods(email: String, query: String? = null, category: String? = null) {
         viewModelScope.launch {
             try {

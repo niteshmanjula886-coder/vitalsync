@@ -207,15 +207,18 @@ fun AiInsightCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-            // Holistic Tailored Summary
-            val summaryText = insight?.summary?.ifBlank { null }
+            // Holistic Tailored Summary (strip redundant log-vitals CTA if backend included it alongside metrics)
+            val logVitalsSentenceRegex = Regex("(?i)\\s*Tap ['\"]?\\+?\\s*Log Vitals?['\"]?[^.]*\\.?\\s*")
+            val rawSummary = insight?.summary?.ifBlank { null }
                 ?: insight?.insight?.summary?.ifBlank { null }
+            val cleanedSummary = rawSummary?.replace(logVitalsSentenceRegex, " ")?.trim()
+            val summaryText = cleanedSummary?.ifBlank { null }
                 ?: if (hasLoggedBiometrics) {
                     "Synthesizing today's logged Heart Rate, SpO2, BP, steps, sleep, and hydration trends."
                 } else {
-                    "Tracking today's steps, sleep, and hydration. Tap '+ Log Vitals' to record Heart Rate, SpO2, or Blood Pressure for full AI insights."
+                    "Tracking today's steps, sleep, and hydration trends."
                 }
             Text(
                 text = summaryText,
@@ -227,9 +230,13 @@ fun AiInsightCard(
             Spacer(modifier = Modifier.height(12.dp))
 
             // Targeted Action Tip Card
-            val actionTipText = insight?.actionTip?.ifBlank { null }
+            val logVitalsPrompt =
+                "Tap '+ Log Vitals' to record Heart Rate, SpO2, or Blood Pressure for full cardiovascular grading."
+            val rawActionTip = insight?.actionTip?.ifBlank { null }
                 ?: insight?.insight?.actionTip?.ifBlank { null }
                 ?: "Keep building consistent movement, sleep, and hydration habits today."
+            val isActionTipJustLogPrompt =
+                !hasLoggedBiometrics && rawActionTip.contains("Log Vitals", ignoreCase = true)
 
             val (tipBg, tipTextColor, tipIcon) = when (effectiveTier) {
                 "ALERT" -> Triple(if (isDark) Color(0xFF2E1A1A) else Color(0xFFFEF2F2), if (isDark) Color(0xFFFCA5A5) else Color(0xFF991B1B), Icons.Rounded.WarningAmber)
@@ -245,38 +252,53 @@ fun AiInsightCard(
                     .then(
                         if (!hasLoggedBiometrics) Modifier.clickable { onLogVitalsClick() } else Modifier
                     )
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.Top) {
                     Icon(
                         imageVector = tipIcon,
                         contentDescription = null,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .size(16.dp),
                         tint = tipTextColor
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = actionTipText,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = tipTextColor,
-                            lineHeight = 16.sp
-                        )
-                        if (!hasLoggedBiometrics) {
-                            Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (isActionTipJustLogPrompt) {
                             Text(
-                                text = "+ Log Vitals manually for complete cardiovascular grading →",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFF0F9F7A)
+                                text = logVitalsPrompt,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isDark) Color(0xFF34D399) else Color(0xFF0F9F7A),
+                                lineHeight = 17.sp
                             )
+                        } else {
+                            Text(
+                                text = rawActionTip,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = tipTextColor,
+                                lineHeight = 17.sp
+                            )
+                            if (!hasLoggedBiometrics) {
+                                Text(
+                                    text = logVitalsPrompt,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isDark) Color(0xFF34D399) else Color(0xFF0F9F7A),
+                                    lineHeight = 16.sp
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
             // Footer info
             Row(

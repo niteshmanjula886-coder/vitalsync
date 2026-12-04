@@ -61,15 +61,16 @@ object ApiConstants {
     /**
      * Active Default Base URL:
      * - Uses 10.0.2.2 if running on an Android Emulator
-     * - Uses host LAN IP 10.205.196.52 for physical phones on Wi-Fi/Hotspot
+     * - Uses host LAN IP (172.23.176.95) for physical phones on the same network
      */
     val DEFAULT_BASE_URL: String
         get() = if (isRunningOnEmulator) EMULATOR_BASE_URL else BASE_URL
 
-    // Resilient timeouts supporting up to 180s for local Ollama / AI inference
-    const val CONNECT_TIMEOUT_SECONDS = 180L
+    // Fail-fast TCP connect timeout (8s) while preserving 180s read timeout for local Ollama AI inference
+    const val CONNECT_TIMEOUT_SECONDS = 8L
+    const val FALLBACK_PROBE_CONNECT_TIMEOUT_SECONDS = 4L
     const val READ_TIMEOUT_SECONDS = 180L
-    const val WRITE_TIMEOUT_SECONDS = 180L
+    const val WRITE_TIMEOUT_SECONDS = 60L
 
     fun resolveNetworkErrorMessage(
         throwable: Throwable?,

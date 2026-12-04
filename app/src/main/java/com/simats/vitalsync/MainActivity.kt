@@ -1169,12 +1169,9 @@ class MainActivity : ComponentActivity() {
                     if (todaySleepMinutes <= 0) {
                         orderedSummaryParts += "No sleep has been logged yet today."
                     }
-                    if (!hasMeasuredBiometricsToday) {
-                        orderedSummaryParts += "Tap '+ Log Vitals' to record Heart Rate, SpO2, or Blood Pressure for complete cardiovascular grading."
-                    }
 
                     val finalTip = if (computedTier == "OPTIMAL" && !hasMeasuredBiometricsToday) {
-                        "Great daily momentum! Tap '+ Log Vitals' on Home to record Heart Rate, SpO2, or Blood Pressure."
+                        "Tap '+ Log Vitals' to record Heart Rate, SpO2, or Blood Pressure for full cardiovascular grading."
                     } else {
                         lowestActionTip
                     }
@@ -1184,7 +1181,9 @@ class MainActivity : ComponentActivity() {
                         score = wellnessScoreVal,
                         statusTitle = headline,
                         overallTier = computedTier,
-                        summary = orderedSummaryParts.take(3).joinToString(" "),
+                        summary = orderedSummaryParts.take(3).joinToString(" ").ifBlank {
+                            "Tracking today's steps, sleep, and hydration trends."
+                        },
                         actionTip = finalTip,
                         metricEvaluations = evaluations,
                         isBtConnected = false,

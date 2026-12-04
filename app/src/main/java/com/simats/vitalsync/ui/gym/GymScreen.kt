@@ -81,6 +81,8 @@ import com.simats.vitalsync.data.model.gym.GymNutritionLogDto
 import com.simats.vitalsync.data.model.gym.WorkoutExerciseDto
 import com.simats.vitalsync.data.model.gym.WorkoutSessionDto
 import com.simats.vitalsync.data.model.gym.WorkoutSetDto
+import com.simats.vitalsync.data.nutrition.IfctUsdaNutritionEngine
+import com.simats.vitalsync.data.nutrition.NutritionSource
 import com.simats.vitalsync.ui.gym.viewmodel.GymViewModel
 import com.simats.vitalsync.ui.gym.viewmodel.GymViewModelFactory
 import com.simats.vitalsync.ui.theme.VitalPrimaryMint
@@ -2461,12 +2463,43 @@ private fun MealItemRow(
                     Text(text = "${meal.fatsG.toInt()}g F", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = Color(0xFFD97706))
                 }
 
-                if (meal.timeFormatted.isNotBlank()) {
-                    Text(
-                        text = meal.timeFormatted,
-                        fontSize = 10.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val resolvedSource = meal.source.ifBlank {
+                        when {
+                            meal.aiFeedback.contains("[IFCT + USDA]", ignoreCase = true) -> "IFCT + USDA"
+                            meal.aiFeedback.contains("[IFCT]", ignoreCase = true) -> NutritionSource.IFCT
+                            meal.aiFeedback.contains("[USDA]", ignoreCase = true) -> NutritionSource.USDA
+                            else -> IfctUsdaNutritionEngine.analyzeMultiItemMeal(meal.foodDescription).primarySource
+                        }
+                    }
+                    val (srcBg, srcText) = when {
+                        resolvedSource.contains(NutritionSource.IFCT) -> VitalPrimaryMint.copy(alpha = 0.14f) to VitalPrimaryMint
+                        else -> Color(0xFF0284C7).copy(alpha = 0.14f) to Color(0xFF0284C7)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(srcBg)
+                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = resolvedSource,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = srcText
+                        )
+                    }
+
+                    if (meal.timeFormatted.isNotBlank()) {
+                        Text(
+                            text = meal.timeFormatted,
+                            fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                        )
+                    }
                 }
             }
 

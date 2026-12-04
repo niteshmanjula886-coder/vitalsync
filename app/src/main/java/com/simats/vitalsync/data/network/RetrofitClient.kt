@@ -161,7 +161,7 @@ object RetrofitClient {
                             .build()
                         try {
                             val altResponse = chain
-                                .withConnectTimeout(ApiConstants.CONNECT_TIMEOUT_SECONDS.toInt(), TimeUnit.SECONDS)
+                                .withConnectTimeout(ApiConstants.FALLBACK_PROBE_CONNECT_TIMEOUT_SECONDS.toInt(), TimeUnit.SECONDS)
                                 .withReadTimeout(ApiConstants.READ_TIMEOUT_SECONDS.toInt(), TimeUnit.SECONDS)
                                 .proceed(altRequest)
                             verifiedBaseUrlPrefix = fallbackBase
@@ -180,9 +180,9 @@ object RetrofitClient {
             }
             .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
             .addInterceptor(logging)
-            .connectTimeout(180, TimeUnit.SECONDS)
-            .readTimeout(180, TimeUnit.SECONDS)
-            .writeTimeout(180, TimeUnit.SECONDS)
+            .connectTimeout(ApiConstants.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(ApiConstants.READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(ApiConstants.WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
