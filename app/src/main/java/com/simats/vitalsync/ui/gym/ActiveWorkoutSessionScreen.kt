@@ -70,6 +70,7 @@ import com.simats.vitalsync.data.WorkoutExercise
 import com.simats.vitalsync.data.WorkoutSession
 import com.simats.vitalsync.data.WorkoutSet
 import com.simats.vitalsync.data.WorkoutSplit
+import com.simats.vitalsync.ui.gym.form.WorkoutFormAnimationCard
 import com.simats.vitalsync.ui.theme.VitalTealDark
 import com.simats.vitalsync.ui.theme.VitalTealPrimary
 import com.simats.vitalsync.ui.theme.VitalsyncTheme
@@ -402,46 +403,61 @@ fun ActiveWorkoutSessionScreen(
 
             // Exercise Set Tracking Cards List
             activeExercises.forEachIndexed { exIndex, we ->
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 8.dp),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color.White),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                ) {
-                    Column(modifier = Modifier.padding(18.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
+                androidx.compose.runtime.key(we.exercise.id.ifEmpty { "${we.exercise.name}_$exIndex" }) {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        shape = RoundedCornerShape(20.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color.White),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text(
+                                        text = we.exercise.name,
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF111827)
+                                    )
+                                    Text(
+                                        text = we.exercise.targetMuscle,
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF6B7280)
+                                    )
+                                }
+
                                 Text(
-                                    text = we.exercise.name,
-                                    fontSize = 16.sp,
+                                    text = "Remove",
+                                    fontSize = 11.sp,
+                                    color = Color(0xFFDC2626),
                                     fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF111827)
-                                )
-                                Text(
-                                    text = we.exercise.targetMuscle,
-                                    fontSize = 12.sp,
-                                    color = Color(0xFF6B7280)
+                                    modifier = Modifier.clickable {
+                                        activeExercises.removeAt(exIndex)
+                                    }
                                 )
                             }
 
-                            Text(
-                                text = "Remove",
-                                fontSize = 11.sp,
-                                color = Color(0xFFDC2626),
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.clickable {
-                                    activeExercises.removeAt(exIndex)
-                                }
-                            )
-                        }
+                            Spacer(modifier = Modifier.height(12.dp))
 
-                        Spacer(modifier = Modifier.height(14.dp))
+                            WorkoutFormAnimationCard(
+                                exerciseName = we.exercise.name,
+                                targetMuscle = we.exercise.targetMuscle,
+                                notes = we.exercise.notes.ifBlank { we.notes },
+                                instanceKey = "session_${we.exercise.id.ifBlank { exIndex.toString() }}",
+                                containerColor = Color(0xFFF8FAFC),
+                                borderColor = Color(0xFFE2E8F0),
+                                primaryTextColor = Color(0xFF111827),
+                                secondaryTextColor = Color(0xFF64748B),
+                                stageBackgroundColor = Color.White
+                            )
+
+                            Spacer(modifier = Modifier.height(14.dp))
 
                         // Header Row
                         Row(
@@ -550,6 +566,7 @@ fun ActiveWorkoutSessionScreen(
                                 .padding(vertical = 4.dp)
                         )
                     }
+                }
                 }
             }
 

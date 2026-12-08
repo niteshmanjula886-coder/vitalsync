@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -81,8 +83,7 @@ import com.simats.vitalsync.data.model.gym.GymNutritionLogDto
 import com.simats.vitalsync.data.model.gym.WorkoutExerciseDto
 import com.simats.vitalsync.data.model.gym.WorkoutSessionDto
 import com.simats.vitalsync.data.model.gym.WorkoutSetDto
-import com.simats.vitalsync.data.nutrition.IfctUsdaNutritionEngine
-import com.simats.vitalsync.data.nutrition.NutritionSource
+import com.simats.vitalsync.ui.gym.form.WorkoutFormAnimationCard
 import com.simats.vitalsync.ui.gym.viewmodel.GymViewModel
 import com.simats.vitalsync.ui.gym.viewmodel.GymViewModelFactory
 import com.simats.vitalsync.ui.theme.VitalPrimaryMint
@@ -114,24 +115,9 @@ fun GymScreen(
         viewModel.initSession(context, userId, userEmail)
     }
 
-    // Refresh telemetry when switching tabs
+    // Refresh telemetry when switching tabs (throttled when cached)
     LaunchedEffect(uiState.selectedTab) {
-        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-        if (uiState.selectedTab == 0) {
-            viewModel.loadGymWorkouts(userId = userId, email = userEmail, date = todayStr)
-        } else if (uiState.selectedTab == 1) {
-            viewModel.loadGymNutrition(
-                userId = userId,
-                email = userEmail,
-                date = todayStr,
-                targetCalories = uiState.activeCaloriesTarget,
-                targetProtein = uiState.activeProteinTargetG,
-                targetCarbs = uiState.activeCarbsTargetG,
-                targetFats = uiState.activeFatsTargetG
-            )
-        } else if (uiState.selectedTab == 2) {
-            viewModel.loadGymAnalytics(userId = userId, email = userEmail)
-        }
+        viewModel.onTabSelectedRefresh(uiState.selectedTab, userId, userEmail, force = false)
     }
 
     // Show Snackbars for feedback
@@ -324,30 +310,36 @@ private fun WorkoutsTabContent(
     // Completion summary dialog state
     var showFinishSummaryDialog by remember { mutableStateOf(false) }
 
-    // Live Metrics Calculation
-    val totalVolume = currentSplitExercises.sumOf { we ->
-        we.sets.filter { it.isCompleted }.sumOf { (it.weightKg * it.reps).toDouble() }
-    }.toFloat()
+    // Live Metrics Calculation (remembered so timer ticks do not recompute volume/sets)
+    val totalVolume = remember(currentSplitExercises) {
+        currentSplitExercises.sumOf { we ->
+            we.sets.filter { it.isCompleted }.sumOf { (it.weightKg * it.reps).toDouble() }
+        }.toFloat()
+    }
 
-    val completedSets = currentSplitExercises.sumOf { we ->
-        we.sets.count { it.isCompleted }
+    val completedSets = remember(currentSplitExercises) {
+        currentSplitExercises.sumOf { we ->
+            we.sets.count { it.isCompleted }
+        }
     }
     val totalSetsDone = completedSets
 
     val activeMinutes = (uiState.workoutTimerSeconds / 60).toInt().coerceAtLeast(1)
-    val estimatedCalories = viewModel.calculateEstimatedCalories(
-        splitName = uiState.selectedSplit,
-        durationMinutes = activeMinutes,
-        completedSets = completedSets,
-        totalVolumeKg = totalVolume
-    )
+    val estimatedCalories = remember(uiState.selectedSplit, activeMinutes, completedSets, totalVolume) {
+        viewModel.calculateEstimatedCalories(
+            splitName = uiState.selectedSplit,
+            durationMinutes = activeMinutes,
+            completedSets = completedSets,
+            totalVolumeKg = totalVolume
+        )
+    }
 
     // Keep ViewModel in sync with live metrics
     LaunchedEffect(totalVolume, totalSetsDone, estimatedCalories) {
         viewModel.updateLiveWorkoutMetrics(totalVolume, totalSetsDone, estimatedCalories)
     }
 
-    val timerFormatted = run {
+    val timerFormatted = remember(uiState.workoutTimerSeconds) {
         val totalSec = uiState.workoutTimerSeconds
         val hrs = totalSec / 3600
         val mins = (totalSec % 3600) / 60
@@ -356,18 +348,18 @@ private fun WorkoutsTabContent(
         else String.format(Locale.US, "%02d:%02d", mins, secs)
     }
 
-    val restFormatted = run {
+    val restFormatted = remember(uiState.restTimerSeconds) {
         val sec = uiState.restTimerSeconds
         val mins = sec / 60
         val s = sec % 60
         String.format(Locale.US, "%02d:%02d", mins, s)
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 28.dp)
     ) {
+        item(key = "hero_timer_banner") {
         // ---------------------------------------------------------------------
         // Hero Active Workout Session Banner (Dark Teal Container)
         // ---------------------------------------------------------------------
@@ -589,7 +581,9 @@ private fun WorkoutsTabContent(
         }
 
         Spacer(modifier = Modifier.height(18.dp))
+        }
 
+        item(key = "training_splits_section") {
         // ---------------------------------------------------------------------
         // Horizontal Training Split Chips & Removable Custom Splits (Issue 1 & 2)
         // ---------------------------------------------------------------------
@@ -687,11 +681,13 @@ private fun WorkoutsTabContent(
         }
 
         Spacer(modifier = Modifier.height(16.dp))
+        }
 
         // ---------------------------------------------------------------------
         // Persistent Exercise Cards & Interactive Set-by-Set Logging (Issue 1)
         // ---------------------------------------------------------------------
         if (currentSplitExercises.isEmpty()) {
+            item(key = "empty_split_card") {
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -735,10 +731,13 @@ private fun WorkoutsTabContent(
                     }
                 }
             }
+            }
         } else {
-            currentSplitExercises.forEachIndexed { exIndex, we ->
-                androidx.compose.runtime.key(we.exercise.id.ifEmpty { "${we.exercise.name}_$exIndex" }) {
-                    Card(
+            itemsIndexed(
+                items = currentSplitExercises,
+                key = { exIndex, we -> "${uiState.selectedSplit}_${we.exercise.id.ifEmpty { we.exercise.name }}_$exIndex" }
+            ) { exIndex, we ->
+                Card(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 6.dp),
@@ -790,6 +789,15 @@ private fun WorkoutsTabContent(
                                     )
                                 }
                             }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            WorkoutFormAnimationCard(
+                                exerciseName = we.exercise.name,
+                                targetMuscle = we.exercise.targetMuscle,
+                                notes = we.exercise.notes.ifBlank { we.notes },
+                                instanceKey = "${uiState.selectedSplit}_${we.exercise.id.ifBlank { exIndex.toString() }}"
+                            )
 
                             Spacer(modifier = Modifier.height(10.dp))
 
@@ -948,10 +956,10 @@ private fun WorkoutsTabContent(
                             }
                         }
                     }
-                }
             }
         }
 
+        item(key = "workout_actions_footer") {
         Spacer(modifier = Modifier.height(10.dp))
 
         // ---------------------------------------------------------------------
@@ -1023,8 +1031,10 @@ private fun WorkoutsTabContent(
         }
 
         Spacer(modifier = Modifier.height(10.dp))
+        }
 
         if (uiState.todayWorkouts.isEmpty()) {
+            item(key = "no_workouts_card") {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(18.dp),
@@ -1059,8 +1069,12 @@ private fun WorkoutsTabContent(
                     )
                 }
             }
+            }
         } else {
-            uiState.todayWorkouts.forEach { workout ->
+            itemsIndexed(
+                items = uiState.todayWorkouts,
+                key = { idx, workout -> workout.id.ifBlank { "workout_$idx" } }
+            ) { _, workout ->
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1188,9 +1202,11 @@ private fun WorkoutsTabContent(
                         }
 
                         // Completed exercises breakdown (strictly completed only)
-                        val completedExercises = workout.exercises.map { exercise ->
-                            exercise.copy(sets = exercise.sets.filter { it.isCompleted })
-                        }.filter { it.sets.isNotEmpty() }
+                        val completedExercises = remember(workout.exercises) {
+                            workout.exercises.map { exercise ->
+                                exercise.copy(sets = exercise.sets.filter { it.isCompleted })
+                            }.filter { it.sets.isNotEmpty() }
+                        }
 
                         if (completedExercises.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(10.dp))
@@ -1209,8 +1225,6 @@ private fun WorkoutsTabContent(
                 }
             }
         }
-
-        Spacer(modifier = Modifier.height(28.dp))
     }
 
     // -------------------------------------------------------------------------
@@ -2400,6 +2414,25 @@ private fun MealCategorySectionCard(
     }
 }
 
+private val SOURCE_BRACKET_TAG_REGEX = Regex(
+    """\s*\[(?:IFCT\s*\+\s*USDA|IFCT|USDA)\]\s*""",
+    RegexOption.IGNORE_CASE
+)
+private val OFFLINE_SOURCE_PREFIX_REGEX = Regex(
+    """^Calculated offline via\s+(?:IFCT\s*\+\s*USDA|IFCT|USDA)\s*:\s*""",
+    RegexOption.IGNORE_CASE
+)
+
+private fun sanitizeMealNoteText(raw: String): String {
+    return raw
+        .replace(SOURCE_BRACKET_TAG_REGEX, " ")
+        .replace(OFFLINE_SOURCE_PREFIX_REGEX, "")
+        .replace(Regex("""\s{2,}"""), " ")
+        .trim()
+        .trimStart(':', '-', '•')
+        .trim()
+}
+
 @Composable
 private fun MealItemRow(
     meal: GymNutritionLogDto,
@@ -2448,62 +2481,68 @@ private fun MealItemRow(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                        .horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
                         text = "${meal.calories} kcal",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
-                        color = VitalPrimaryMint
+                        color = VitalPrimaryMint,
+                        maxLines = 1,
+                        softWrap = false
                     )
-                    Text(text = "•", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(text = "${meal.proteinG.toInt()}g P", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = Color(0xFF026C54))
-                    Text(text = "${meal.carbsG.toInt()}g C", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = Color(0xFF0284C7))
-                    Text(text = "${meal.fatsG.toInt()}g F", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = Color(0xFFD97706))
+                    Text(
+                        text = "•",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Text(
+                        text = "${meal.proteinG.toInt()}g P",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color(0xFF026C54),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Text(
+                        text = "${meal.carbsG.toInt()}g C",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color(0xFF0284C7),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Text(
+                        text = "${meal.fatsG.toInt()}g F",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color(0xFFD97706),
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    val resolvedSource = meal.source.ifBlank {
-                        when {
-                            meal.aiFeedback.contains("[IFCT + USDA]", ignoreCase = true) -> "IFCT + USDA"
-                            meal.aiFeedback.contains("[IFCT]", ignoreCase = true) -> NutritionSource.IFCT
-                            meal.aiFeedback.contains("[USDA]", ignoreCase = true) -> NutritionSource.USDA
-                            else -> IfctUsdaNutritionEngine.analyzeMultiItemMeal(meal.foodDescription).primarySource
-                        }
-                    }
-                    val (srcBg, srcText) = when {
-                        resolvedSource.contains(NutritionSource.IFCT) -> VitalPrimaryMint.copy(alpha = 0.14f) to VitalPrimaryMint
-                        else -> Color(0xFF0284C7).copy(alpha = 0.14f) to Color(0xFF0284C7)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(srcBg)
-                            .padding(horizontal = 5.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = resolvedSource,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = srcText
-                        )
-                    }
-
-                    if (meal.timeFormatted.isNotBlank()) {
-                        Text(
-                            text = meal.timeFormatted,
-                            fontSize = 10.5.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                        )
-                    }
+                if (meal.timeFormatted.isNotBlank()) {
+                    Text(
+                        text = meal.timeFormatted.trim(),
+                        fontSize = 10.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Clip
+                    )
                 }
             }
 
-            if (meal.aiFeedback.isNotBlank()) {
+            val cleanFeedback = sanitizeMealNoteText(meal.aiFeedback)
+            if (cleanFeedback.isNotBlank()) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
@@ -2514,7 +2553,7 @@ private fun MealItemRow(
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = meal.aiFeedback,
+                        text = cleanFeedback,
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         lineHeight = 14.sp

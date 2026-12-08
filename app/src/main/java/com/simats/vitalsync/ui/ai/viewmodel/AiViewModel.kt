@@ -20,6 +20,7 @@ import com.simats.vitalsync.ui.ai.ChatMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,7 +51,8 @@ data class AiUiState(
     val weeklyReport: WeeklyReportDto? = null,
     val isWeeklyTrendsLoading: Boolean = false,
     val errorMessage: String? = null,
-    val activeModelLabel: String = "VitalSync AI • Active"
+    val activeModelLabel: String = "VitalSync AI • Active",
+    val streamingMessage: ChatMessage? = null
 )
 
 class AiViewModel(
@@ -407,6 +409,7 @@ class AiViewModel(
                 isSending = false,
                 isAiThinking = false,
                 isGenerating = false,
+                streamingMessage = null,
                 errorMessage = null
             )
         }
@@ -430,6 +433,7 @@ class AiViewModel(
                 isAiThinking = false,
                 isGenerating = false,
                 isLoadingMessages = false,
+                streamingMessage = null,
                 errorMessage = null
             )
         }
@@ -633,6 +637,30 @@ class AiViewModel(
                             text = replyText,
                             timeText = result.data.aiResponse?.timeText?.ifBlank { null } ?: getCurrentTimeText()
                         )
+                        val revealSnapshots = buildProgressiveRevealSnapshots(replyText)
+                        val shouldStreamReveal = revealSnapshots.size > 1 &&
+                            !replyText.equals(AiChatAssistantRules.FALLBACK_CANNOT_ASSIST, ignoreCase = true)
+
+                        if (shouldStreamReveal) {
+                            _isAiThinking.value = false
+                            for (snapshot in revealSnapshots) {
+                                val stillSameThread = _uiState.value.currentSessionId == effectiveLocalSessionId ||
+                                    _uiState.value.currentSessionId == returnedSessionId
+                                if (!stillSameThread || silentCancelOnSwitch) break
+                                _uiState.update {
+                                    it.copy(
+                                        isSending = false,
+                                        isAiThinking = false,
+                                        isGenerating = true,
+                                        currentSessionId = returnedSessionId,
+                                        currentSessionTitle = returnedSessionTitle,
+                                        streamingMessage = aiMsg.copy(text = snapshot)
+                                    )
+                                }
+                                delay(52L)
+                            }
+                        }
+
                         val finalMessages = updatedMessagesWithUser + aiMsg
                         persistConversationSnapshot(returnedSessionId, returnedSessionTitle, finalMessages)
                         val (finalSessions, finalSearch) = readLocalSessionsAndSearch(resolvedUserId, resolvedEmail)
@@ -645,6 +673,7 @@ class AiViewModel(
                                 sessionSearchTexts = finalSearch,
                                 currentSessionId = if (isViewingSameThread) returnedSessionId else it.currentSessionId,
                                 currentSessionTitle = if (isViewingSameThread) returnedSessionTitle else it.currentSessionTitle,
+                                streamingMessage = null,
                                 activeModelLabel = "VitalSync AI • Active"
                             )
                         }
@@ -659,13 +688,14 @@ class AiViewModel(
                 }
             } catch (ce: CancellationException) {
                 if (!silentCancelOnSwitch) {
-                    val stoppedNotice = ChatMessage(
+                    val activePartial = _uiState.value.streamingMessage?.takeIf { it.text.isNotBlank() }
+                    val committedStopMsg = activePartial ?: ChatMessage(
                         id = UUID.randomUUID().toString(),
                         sender = "AI",
                         text = "Generation stopped.",
                         timeText = getCurrentTimeText()
                     )
-                    val msgsWithStop = updatedMessagesWithUser + stoppedNotice
+                    val msgsWithStop = updatedMessagesWithUser + committedStopMsg
                     persistConversationSnapshot(effectiveLocalSessionId, derivedTitle, msgsWithStop)
                     val (stopSessions, stopSearch) = readLocalSessionsAndSearch(resolvedUserId, resolvedEmail)
                     _uiState.update {
@@ -673,11 +703,13 @@ class AiViewModel(
                             messages = if (it.currentSessionId == effectiveLocalSessionId) msgsWithStop else it.messages,
                             sessions = stopSessions,
                             sessionSearchTexts = stopSearch,
+                            streamingMessage = null,
                             errorMessage = null
                         )
                     }
                 }
             } catch (e: Exception) {
+                _uiState.update { it.copy(streamingMessage = null) }
                 appendFallbackReply(ApiConstants.resolveNetworkErrorMessage(e))
             } finally {
                 _isAiThinking.value = false
@@ -686,7 +718,8 @@ class AiViewModel(
                     it.copy(
                         isSending = false,
                         isAiThinking = false,
-                        isGenerating = false
+                        isGenerating = false,
+                        streamingMessage = null
                     )
                 }
             }
@@ -841,6 +874,49 @@ class AiViewModel(
                 loadSessions(userId = resolvedUserId, email = resolvedEmail)
             }
         }
+    }
+
+    private fun buildProgressiveRevealSnapshots(fullText: String): List<String> {
+        val trimmed = fullText.trim()
+        if (trimmed.length <= 45) return listOf(trimmed)
+
+        val chunks = mutableListOf<String>()
+        val lines = trimmed.split('\n')
+        val builder = StringBuilder()
+
+        for ((idx, line) in lines.withIndex()) {
+            if (idx > 0) builder.append('\n')
+            val cleanLine = line.trimEnd()
+            if (cleanLine.isEmpty()) continue
+
+            if (cleanLine.length <= 95 || cleanLine.contains("**")) {
+                builder.append(cleanLine)
+                chunks.add(builder.toString())
+            } else {
+                val words = cleanLine.split(Regex("\\s+"))
+                var countInStep = 0
+                for ((wIdx, w) in words.withIndex()) {
+                    if (wIdx > 0) builder.append(' ')
+                    builder.append(w)
+                    countInStep++
+                    if (countInStep >= 6 || wIdx == words.lastIndex) {
+                        chunks.add(builder.toString())
+                        countInStep = 0
+                    }
+                }
+            }
+        }
+
+        if (chunks.isEmpty()) return listOf(trimmed)
+        if (chunks.last() != trimmed) chunks.add(trimmed)
+
+        // Cap total ticks so very long replies stay crisp and never feel sluggish
+        val maxTicks = 28
+        if (chunks.size <= maxTicks) return chunks
+        val stride = (chunks.size + maxTicks - 1) / maxTicks
+        val thinned = chunks.filterIndexed { i, _ -> i % stride == 0 }.toMutableList()
+        if (thinned.lastOrNull() != trimmed) thinned.add(trimmed)
+        return thinned
     }
 
     private fun sanitizeAiReply(raw: String): String {

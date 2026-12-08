@@ -23,6 +23,7 @@ import com.simats.vitalsync.data.network.ApiConstants
 import com.simats.vitalsync.data.nutrition.IfctUsdaNutritionEngine
 import com.simats.vitalsync.data.repository.GymRepository
 import com.simats.vitalsync.data.repository.Resource
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,10 +51,17 @@ class GymViewModel(
 
     private var prefs: SharedPreferences? = null
     private val gson = Gson()
+    private val workoutListType = object : TypeToken<List<WorkoutExercise>>() {}.type
 
     // Timer coroutine jobs
     private var workoutTimerJob: Job? = null
     private var restTimerJob: Job? = null
+    private var initJob: Job? = null
+
+    private var initializedIdentityKey: String? = null
+    private var lastWorkoutsSyncMs: Long = 0L
+    private var lastNutritionSyncMs: Long = 0L
+    private var lastAnalyticsSyncMs: Long = 0L
 
     // Legacy State Flows for backward compatibility with sub-screens
     private val _splitsState = MutableStateFlow(SplitsUiState())
@@ -84,82 +92,145 @@ class GymViewModel(
     fun initSession(context: Context, userId: Int?, email: String?) {
         currentUserId = userId
         currentUserEmail = email
-        if (prefs == null) {
-            prefs = context.applicationContext.getSharedPreferences("vitalsync_gym_preferences", Context.MODE_PRIVATE)
-        }
-        val p = prefs ?: return
-        val sessionManager = SessionManager.getInstance(context)
-
-        // 1. Load Custom Splits
-        val savedSplitsSet = p.getStringSet("key_custom_splits", emptySet()) ?: emptySet()
-        val customSplitsList = savedSplitsSet.toList()
-
-        // 2. Load Protein & Macro Target Settings (Issue 5)
-        val savedMode = p.getString("key_protein_mode", "BODY_WEIGHT") ?: "BODY_WEIGHT"
-        val savedMult = p.getFloat("key_protein_multiplier", 1.8f)
-        val savedCustomProt = p.getFloat("key_custom_protein", 140f)
-        val savedCustomCal = p.getInt("key_custom_calories", 2200)
-        val savedCustomCarbs = p.getFloat("key_custom_carbs", (savedCustomCal * 0.45f / 4f))
-        val savedCustomFats = p.getFloat("key_custom_fats", (savedCustomCal * 0.25f / 9f))
-
-        val profileWeight = sessionManager.getUser()?.weight ?: 0f
-        val savedWeight = p.getFloat("key_body_weight", if (profileWeight > 0f) profileWeight else 70f)
-        val activeWeight = if (profileWeight > 0f) profileWeight else savedWeight
-
+        val appContext = context.applicationContext
+        val identityKey = "${userId ?: 0}|${email.orEmpty().trim().lowercase()}"
         val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
 
-        _uiState.update {
-            it.copy(
-                customSplits = customSplitsList,
-                proteinTargetMode = savedMode,
-                bodyWeightMultiplier = savedMult,
-                customProteinTargetG = savedCustomProt,
-                customCarbsTargetG = savedCustomCarbs,
-                customFatsTargetG = savedCustomFats,
-                customCaloriesTarget = savedCustomCal,
-                bodyWeightKg = activeWeight,
-                selectedAnalyticsDate = todayStr
-            )
+        // Fast-path: render cached in-memory splits & state immediately on return navigation
+        if (initializedIdentityKey == identityKey && _splitExercises.value.isNotEmpty()) {
+            onTabSelectedRefresh(_uiState.value.selectedTab, userId, email, force = false)
+            return
         }
 
-        // 3. Load & Initialize Split Exercises (Issue 1)
-        val allSplits = listOf("Push", "Pull", "Legs", "Arms", "Cardio", "Abs") + customSplitsList
-        val map = mutableMapOf<String, List<WorkoutExercise>>()
-        allSplits.forEach { split ->
-            val isInitKey = "isSplitInitialized_$split"
-            val isInit = p.getBoolean(isInitKey, false)
-            if (!isInit) {
-                val defaults = createDefaultWorkoutExercises(split)
-                map[split] = defaults
-                saveSplitExercisesToPrefs(split, defaults)
-                p.edit().putBoolean(isInitKey, true).apply()
-            } else {
-                val json = p.getString("split_exercises_$split", null)
-                if (json != null) {
-                    val type = object : TypeToken<List<WorkoutExercise>>() {}.type
-                    val list: List<WorkoutExercise> = try {
-                        gson.fromJson(json, type) ?: emptyList()
-                    } catch (_: Exception) {
-                        createDefaultWorkoutExercises(split)
-                    }
-                    map[split] = list
+        initializedIdentityKey = identityKey
+        initJob?.cancel()
+        initJob = viewModelScope.launch(Dispatchers.IO) {
+            val localPrefs = prefs ?: appContext
+                .getSharedPreferences("vitalsync_gym_preferences", Context.MODE_PRIVATE)
+                .also { prefs = it }
+            val sessionManager = SessionManager.getInstance(appContext)
+
+            // 1. Load Custom Splits & Protein/Macro settings off main thread
+            val savedSplitsSet = localPrefs.getStringSet("key_custom_splits", emptySet()) ?: emptySet()
+            val customSplitsList = savedSplitsSet.toList()
+
+            val savedMode = localPrefs.getString("key_protein_mode", "BODY_WEIGHT") ?: "BODY_WEIGHT"
+            val savedMult = localPrefs.getFloat("key_protein_multiplier", 1.8f)
+            val savedCustomProt = localPrefs.getFloat("key_custom_protein", 140f)
+            val savedCustomCal = localPrefs.getInt("key_custom_calories", 2200)
+            val savedCustomCarbs = localPrefs.getFloat("key_custom_carbs", (savedCustomCal * 0.45f / 4f))
+            val savedCustomFats = localPrefs.getFloat("key_custom_fats", (savedCustomCal * 0.25f / 9f))
+
+            val profileWeight = sessionManager.getUser()?.weight ?: 0f
+            val savedWeight = localPrefs.getFloat("key_body_weight", if (profileWeight > 0f) profileWeight else 70f)
+            val activeWeight = if (profileWeight > 0f) profileWeight else savedWeight
+
+            _uiState.update {
+                it.copy(
+                    customSplits = customSplitsList,
+                    proteinTargetMode = savedMode,
+                    bodyWeightMultiplier = savedMult,
+                    customProteinTargetG = savedCustomProt,
+                    customCarbsTargetG = savedCustomCarbs,
+                    customFatsTargetG = savedCustomFats,
+                    customCaloriesTarget = savedCustomCal,
+                    bodyWeightKg = activeWeight,
+                    selectedAnalyticsDate = todayStr
+                )
+            }
+
+            // 2. Load active split FIRST for instant first paint, then remaining splits off main thread
+            val allSplits = listOf("Push", "Pull", "Legs", "Arms", "Cardio", "Abs") + customSplitsList
+            val activeSplit = _uiState.value.selectedSplit
+
+            fun loadOrSeedSplit(split: String): List<WorkoutExercise> {
+                val isInitKey = "isSplitInitialized_$split"
+                return if (!localPrefs.getBoolean(isInitKey, false)) {
+                    val defaults = createDefaultWorkoutExercises(split)
+                    localPrefs.edit()
+                        .putString("split_exercises_$split", gson.toJson(defaults))
+                        .putBoolean(isInitKey, true)
+                        .apply()
+                    defaults
                 } else {
-                    map[split] = emptyList()
+                    val json = localPrefs.getString("split_exercises_$split", null)
+                    if (json != null) {
+                        try {
+                            gson.fromJson<List<WorkoutExercise>>(json, workoutListType) ?: emptyList()
+                        } catch (_: Exception) {
+                            createDefaultWorkoutExercises(split)
+                        }
+                    } else {
+                        emptyList()
+                    }
+                }
+            }
+
+            val firstList = loadOrSeedSplit(activeSplit)
+            _splitExercises.update { it + (activeSplit to firstList) }
+
+            val fullMap = mutableMapOf<String, List<WorkoutExercise>>()
+            fullMap[activeSplit] = firstList
+            allSplits.forEach { split ->
+                if (split != activeSplit) {
+                    fullMap[split] = loadOrSeedSplit(split)
+                }
+            }
+            _splitExercises.value = fullMap
+
+            // 3. Sync ONLY the currently visible tab in background (avoiding 3x concurrent cold-entry fetches)
+            onTabSelectedRefresh(_uiState.value.selectedTab, userId, email, force = true)
+        }
+    }
+
+    fun onTabSelectedRefresh(
+        tabIndex: Int,
+        userId: Int?,
+        email: String?,
+        force: Boolean = false
+    ) {
+        val now = System.currentTimeMillis()
+        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val state = _uiState.value
+        val staleWindowMs = 20_000L
+
+        when (tabIndex) {
+            0 -> {
+                if (force || state.todayWorkouts.isEmpty() || (now - lastWorkoutsSyncMs) > staleWindowMs) {
+                    lastWorkoutsSyncMs = now
+                    loadGymWorkouts(userId = userId, email = email, date = todayStr)
+                }
+            }
+            1 -> {
+                if (force || state.todayNutrition == null || (now - lastNutritionSyncMs) > staleWindowMs) {
+                    lastNutritionSyncMs = now
+                    loadGymNutrition(
+                        userId = userId,
+                        email = email,
+                        date = todayStr,
+                        targetCalories = state.activeCaloriesTarget,
+                        targetProtein = state.activeProteinTargetG,
+                        targetCarbs = state.activeCarbsTargetG,
+                        targetFats = state.activeFatsTargetG
+                    )
+                }
+            }
+            2 -> {
+                if (force || state.analyticsData == null || (now - lastAnalyticsSyncMs) > staleWindowMs) {
+                    lastAnalyticsSyncMs = now
+                    loadGymAnalytics(userId = userId, email = email, date = state.selectedAnalyticsDate.ifBlank { todayStr })
                 }
             }
         }
-        _splitExercises.value = map
-
-        // 4. Load Remote Gym Data
-        loadGymWorkouts(userId = userId, email = email, date = todayStr)
-        loadGymNutrition(userId = userId, email = email, date = todayStr)
-        loadGymAnalytics(userId = userId, email = email, date = todayStr)
     }
 
     private fun saveSplitExercisesToPrefs(split: String, list: List<WorkoutExercise>) {
         val p = prefs ?: return
-        val json = gson.toJson(list)
-        p.edit().putString("split_exercises_$split", json).apply()
+        val snapshot = list.toList()
+        viewModelScope.launch(Dispatchers.IO) {
+            val json = gson.toJson(snapshot)
+            p.edit().putString("split_exercises_$split", json).apply()
+        }
     }
 
     // =========================================================================
@@ -1266,8 +1337,14 @@ class GymViewModel(
     }
 
     fun resetState() {
+        initJob?.cancel()
         workoutTimerJob?.cancel()
         restTimerJob?.cancel()
+        initializedIdentityKey = null
+        lastWorkoutsSyncMs = 0L
+        lastNutritionSyncMs = 0L
+        lastAnalyticsSyncMs = 0L
+        _splitExercises.value = emptyMap()
         _uiState.value = GymUiState()
         _splitsState.value = SplitsUiState()
         _exercisesState.value = ExercisesUiState()

@@ -72,6 +72,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -89,8 +90,12 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -120,7 +125,10 @@ import com.simats.vitalsync.ui.theme.VitalTealDark
 import com.simats.vitalsync.ui.theme.VitalTealPrimary
 import com.simats.vitalsync.ui.theme.VitalsyncTheme
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -162,6 +170,15 @@ fun AiChatScreen(
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val coroutineScope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
+    val density = LocalDensity.current
+    val topMarginPx = remember(density) { with(density) { 12.dp.roundToPx() } }
+
+    var viewportHeightPx by remember { mutableIntStateOf(0) }
+    var lastAiTopPx by remember { mutableIntStateOf(0) }
+    var lastAiHeightPx by remember { mutableIntStateOf(0) }
+    var streamingTopPx by remember { mutableIntStateOf(0) }
+    var streamingHeightPx by remember { mutableIntStateOf(0) }
+    var anchoredStreamingId by remember { mutableStateOf<String?>(null) }
 
     // Load saved chat sessions and initial conversation for the active user
     LaunchedEffect(resolvedUserId, resolvedEmail) {
@@ -179,9 +196,56 @@ fun AiChatScreen(
         }
     }
 
-    // Smooth auto-scroll to bottom whenever message count changes or AI begins typing
-    LaunchedEffect(uiState.messages.size, uiState.isAiThinking, uiState.isSending) {
-        scrollState.animateScrollTo(scrollState.maxValue)
+    // While user sends or AI thinks, keep prompt & thinking indicator visible at bottom
+    LaunchedEffect(uiState.isAiThinking, uiState.isSending) {
+        if (uiState.isAiThinking || uiState.isSending) {
+            anchoredStreamingId = null
+            yield()
+            scrollState.animateScrollTo(scrollState.maxValue)
+        }
+    }
+
+    // During live chunk-by-chunk reveal: follow growth while it fits, then anchor cleanly to top of AI reply
+    LaunchedEffect(uiState.streamingMessage?.id, streamingHeightPx, streamingTopPx, viewportHeightPx) {
+        val streamMsg = uiState.streamingMessage ?: return@LaunchedEffect
+        if (viewportHeightPx <= 0 || streamingHeightPx <= 0 || scrollState.isScrollInProgress) return@LaunchedEffect
+
+        val maxFitHeight = (viewportHeightPx - topMarginPx).coerceAtLeast(1)
+        if (streamingHeightPx > maxFitHeight) {
+            val anchorY = (streamingTopPx - topMarginPx).coerceIn(0, scrollState.maxValue)
+            if (anchoredStreamingId != streamMsg.id) {
+                anchoredStreamingId = streamMsg.id
+                if (abs(scrollState.value - anchorY) > 12) {
+                    scrollState.animateScrollTo(anchorY)
+                }
+            }
+        } else {
+            anchoredStreamingId = null
+            scrollState.animateScrollTo(scrollState.maxValue)
+        }
+    }
+
+    // When a conversation opens or finishes generating, scroll long AI replies to their top instead of cutting off the start
+    val lastMessageId = uiState.messages.lastOrNull()?.id
+    val lastMessageSender = uiState.messages.lastOrNull()?.sender
+    LaunchedEffect(uiState.currentSessionId, lastMessageId, uiState.messages.size, uiState.streamingMessage == null, viewportHeightPx) {
+        if (uiState.streamingMessage != null || uiState.isAiThinking || uiState.isSending || uiState.isLoadingMessages) {
+            return@LaunchedEffect
+        }
+        val msgCount = uiState.messages.size
+        if (msgCount == 0 || viewportHeightPx <= 0) return@LaunchedEffect
+
+        yield()
+        val isLastAi = !lastMessageSender.equals("USER", ignoreCase = true)
+        val maxFitHeight = (viewportHeightPx - topMarginPx).coerceAtLeast(1)
+        val targetY = if (isLastAi && lastAiHeightPx > maxFitHeight) {
+            (lastAiTopPx - topMarginPx).coerceIn(0, scrollState.maxValue)
+        } else {
+            scrollState.maxValue
+        }
+        if (abs(scrollState.value - targetY) > 12) {
+            scrollState.animateScrollTo(targetY)
+        }
     }
 
     fun submitMessage(textToSend: String) {
@@ -451,10 +515,11 @@ fun AiChatScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
+                        .onSizeChanged { viewportHeightPx = it.height }
                         .verticalScroll(scrollState)
                 ) {
 
-                if (uiState.messages.isEmpty() && !uiState.isLoadingMessages && !uiState.isAiThinking) {
+                if (uiState.messages.isEmpty() && uiState.streamingMessage == null && !uiState.isLoadingMessages && !uiState.isAiThinking) {
                     Spacer(modifier = Modifier.height(20.dp))
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -593,70 +658,39 @@ fun AiChatScreen(
                             }
                         }
                     } else {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(end = 28.dp, bottom = 12.dp),
-                            horizontalAlignment = Alignment.Start
-                        ) {
-                            Card(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(20.dp),
-                                colors = CardDefaults.cardColors(containerColor = if (isDark) CarbonDarkSurface else Color(0xFFF3E8FF)),
-                                border = if (isDark) BorderStroke(1.dp, Color(0xFF2F2F2F)) else null,
-                                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-                            ) {
-                                Column(modifier = Modifier.padding(16.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.AutoAwesome,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(14.dp),
-                                                tint = if (isDark) Color(0xFFC084FC) else Color(0xFF7C3AED)
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text(
-                                                text = "VitalSync AI",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (isDark) Color(0xFFC084FC) else Color(0xFF7C3AED)
-                                            )
-                                        }
-
-                                        if (msg.timeText.isNotBlank()) {
-                                            Text(
-                                                text = msg.timeText,
-                                                fontSize = 10.sp,
-                                                color = if (isDark) Color(0xFF8E8E93) else Color(0xFF9CA3AF)
-                                            )
-                                        }
-                                    }
-
-                                    Spacer(modifier = Modifier.height(6.dp))
-
-                                    val formattedText = remember(msg.text) {
-                                        formatAiMessageAnnotatedString(msg.text)
-                                    }
-                                    Text(
-                                        text = formattedText,
-                                        fontSize = 14.sp,
-                                        color = if (isDark) Color(0xFFECECEC) else Color(0xFF111827),
-                                        lineHeight = 21.sp
-                                    )
+                        val isLastMessage = (index == uiState.messages.lastIndex) && uiState.streamingMessage == null
+                        AiResponseBubbleCard(
+                            msg = msg,
+                            isDark = isDark,
+                            isStreaming = false,
+                            modifier = if (isLastMessage) {
+                                Modifier.onGloballyPositioned { coords ->
+                                    lastAiTopPx = coords.positionInParent().y.roundToInt()
+                                    lastAiHeightPx = coords.size.height
                                 }
+                            } else {
+                                Modifier
                             }
-                        }
+                        )
                     }
                 }
             }
 
+                // Live progressive AI response card
+                uiState.streamingMessage?.let { activeStreamMsg ->
+                    AiResponseBubbleCard(
+                        msg = activeStreamMsg,
+                        isDark = isDark,
+                        isStreaming = true,
+                        modifier = Modifier.onGloballyPositioned { coords ->
+                            streamingTopPx = coords.positionInParent().y.roundToInt()
+                            streamingHeightPx = coords.size.height
+                        }
+                    )
+                }
+
                 // Dedicated AI Thinking / Typing Bubble
-                if (uiState.isAiThinking || uiState.isSending) {
+                if ((uiState.isAiThinking || uiState.isSending) && uiState.streamingMessage == null) {
                     TypingIndicatorBubble()
                 }
 
@@ -1452,6 +1486,82 @@ private fun formatAiMessageAnnotatedString(rawText: String): AnnotatedString {
             }
             append(cleaned[idx])
             idx++
+        }
+    }
+}
+
+@Composable
+private fun AiResponseBubbleCard(
+    msg: ChatMessage,
+    isDark: Boolean,
+    isStreaming: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(end = 28.dp, bottom = 12.dp),
+        horizontalAlignment = Alignment.Start
+    ) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = if (isDark) CarbonDarkSurface else Color(0xFFF3E8FF)
+            ),
+            border = if (isDark) BorderStroke(1.dp, Color(0xFF2F2F2F)) else null,
+            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = if (isDark) Color(0xFFC084FC) else Color(0xFF7C3AED)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "VitalSync AI",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isDark) Color(0xFFC084FC) else Color(0xFF7C3AED)
+                        )
+                    }
+
+                    if (isStreaming) {
+                        Text(
+                            text = "Generating...",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isDark) Color(0xFFC084FC) else Color(0xFF7C3AED)
+                        )
+                    } else if (msg.timeText.isNotBlank()) {
+                        Text(
+                            text = msg.timeText,
+                            fontSize = 10.sp,
+                            color = if (isDark) Color(0xFF8E8E93) else Color(0xFF9CA3AF)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                val formattedText = remember(msg.text) {
+                    formatAiMessageAnnotatedString(msg.text)
+                }
+                Text(
+                    text = formattedText,
+                    fontSize = 14.sp,
+                    color = if (isDark) Color(0xFFECECEC) else Color(0xFF111827),
+                    lineHeight = 21.sp
+                )
+            }
         }
     }
 }
