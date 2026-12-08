@@ -94,24 +94,34 @@ object AiChatAssistantRules {
         if (trimmed.isEmpty()) return true
 
         val lower = trimmed.lowercase()
-        val unanswerableMarkers = listOf(
+        val exactOrErrorMarkers = listOf(
             "sorry i can't assist with you",
             "unable to reach vitalsync ai",
             "vitalsync ai engine returned an empty",
-            "vitalsync backend encountered",
-            "based on your current telemetry profile",
-            "i'm tracking your activity:",
+            "vitalsync backend encountered"
+        )
+        if (exactOrErrorMarkers.any { lower.contains(it) }) {
+            return true
+        }
+
+        // Only treat generic refusal phrases as unanswerable when the reply itself is a short refusal
+        // rather than a detailed multi-line/bulleted health answer with a brief caveat.
+        val isSubstantiveResponse = trimmed.length > 180 || trimmed.contains('\n') || trimmed.contains('•')
+        if (isSubstantiveResponse) {
+            return false
+        }
+
+        val shortRefusalMarkers = listOf(
             "i cannot answer that",
             "i can't help with that",
             "i am unable to assist",
             "i cannot assist with that",
             "i don't have the ability",
-            "i do not have access to",
             "outside my capabilities",
             "as an ai, i cannot",
             "as an ai language model"
         )
-        return unanswerableMarkers.any { lower.contains(it) }
+        return shortRefusalMarkers.any { lower.contains(it) }
     }
 
     fun normalizeAssistantReply(rawReply: String?): String {
