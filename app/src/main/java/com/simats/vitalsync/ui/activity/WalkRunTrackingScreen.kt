@@ -213,6 +213,16 @@ fun WalkRunTrackingScreen(
     // Navigation Tab & Session History state
     var selectedScreenTab by remember { mutableIntStateOf(0) }
     var sessionRecords by remember { mutableStateOf(repository.getActivitySessionRecords()) }
+    val (weatherSnapshot, isWeatherLoading) = rememberActivityWeather(
+        context = context,
+        latitude = telemetry.currentLatitude,
+        longitude = telemetry.currentLongitude
+    )
+    val (airQualitySnapshot, isAirQualityLoading) = rememberActivityAirQuality(
+        context = context,
+        latitude = telemetry.currentLatitude,
+        longitude = telemetry.currentLongitude
+    )
 
     // Map and Overlay references
     var isCameraFollowing by remember { mutableStateOf(true) }
@@ -1276,6 +1286,17 @@ fun WalkRunTrackingScreen(
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            ActivityWeatherBanner(
+                activityMode = activityMode,
+                weather = weatherSnapshot,
+                isLoading = isWeatherLoading,
+                isDark = isDark,
+                airQuality = airQualitySnapshot,
+                isAirQualityLoading = isAirQualityLoading
+            )
 
             Spacer(modifier = Modifier.height(14.dp))
 

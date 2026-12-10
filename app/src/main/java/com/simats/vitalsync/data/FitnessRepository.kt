@@ -2,6 +2,8 @@ package com.simats.vitalsync.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.simats.vitalsync.data.sensor.ActivityAirQualitySnapshot
+import com.simats.vitalsync.data.sensor.ActivityWeatherSnapshot
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -18,7 +20,9 @@ data class ActivitySessionRecord(
     val steps: Int = 0,
     val avgPace: String = "00:00 /km",
     val trackingSource: String = "phone_sensor",
-    val routeCoordinatesJson: String = ""
+    val routeCoordinatesJson: String = "",
+    val weatherSnapshot: ActivityWeatherSnapshot? = null,
+    val airQualitySnapshot: ActivityAirQualitySnapshot? = null
 )
 
 data class ActivityStatsSummary(
@@ -212,7 +216,9 @@ class FitnessRepository private constructor(context: Context) {
                         steps = obj.optInt("steps", 0),
                         avgPace = obj.optString("avgPace", "00:00 /km"),
                         trackingSource = obj.optString("trackingSource", "phone_sensor"),
-                        routeCoordinatesJson = obj.optString("routeCoordinatesJson", "")
+                        routeCoordinatesJson = obj.optString("routeCoordinatesJson", ""),
+                        weatherSnapshot = ActivityWeatherSnapshot.fromJson(obj.optJSONObject("weatherSnapshot")),
+                        airQualitySnapshot = ActivityAirQualitySnapshot.fromJson(obj.optJSONObject("airQualitySnapshot"))
                     )
                 )
             }
@@ -221,29 +227,31 @@ class FitnessRepository private constructor(context: Context) {
         return list
     }
 
+    private fun recordToJson(r: ActivitySessionRecord): JSONObject = JSONObject().apply {
+        put("activityType", r.activityType)
+        put("durationSeconds", r.durationSeconds)
+        put("distanceKm", r.distanceKm)
+        put("caloriesBurned", r.caloriesBurned)
+        put("dateString", r.dateString)
+        put("sessionUuid", r.sessionUuid)
+        put("targetType", r.targetType)
+        put("targetValue", r.targetValue)
+        put("steps", r.steps)
+        put("avgPace", r.avgPace)
+        put("trackingSource", r.trackingSource)
+        put("routeCoordinatesJson", r.routeCoordinatesJson)
+        if (r.weatherSnapshot != null) {
+            put("weatherSnapshot", r.weatherSnapshot.toJson())
+        }
+        if (r.airQualitySnapshot != null) {
+            put("airQualitySnapshot", r.airQualitySnapshot.toJson())
+        }
+    }
+
     fun saveActivitySessionRecord(record: ActivitySessionRecord) {
         val currentList = getActivitySessionRecords().toMutableList()
         currentList.add(0, record)
-
-        val array = JSONArray()
-        for (r in currentList) {
-            val obj = JSONObject().apply {
-                put("activityType", r.activityType)
-                put("durationSeconds", r.durationSeconds)
-                put("distanceKm", r.distanceKm)
-                put("caloriesBurned", r.caloriesBurned)
-                put("dateString", r.dateString)
-                put("sessionUuid", r.sessionUuid)
-                put("targetType", r.targetType)
-                put("targetValue", r.targetValue)
-                put("steps", r.steps)
-                put("avgPace", r.avgPace)
-                put("trackingSource", r.trackingSource)
-                put("routeCoordinatesJson", r.routeCoordinatesJson)
-            }
-            array.put(obj)
-        }
-        prefs.edit().putString("key_activity_session_records", array.toString()).apply()
+        saveActivitySessionRecordsList(currentList)
     }
 
     fun deleteActivitySessionRecord(sessionUuid: String) {
@@ -266,21 +274,7 @@ class FitnessRepository private constructor(context: Context) {
     private fun saveActivitySessionRecordsList(records: List<ActivitySessionRecord>) {
         val array = JSONArray()
         for (r in records) {
-            val obj = JSONObject().apply {
-                put("activityType", r.activityType)
-                put("durationSeconds", r.durationSeconds)
-                put("distanceKm", r.distanceKm)
-                put("caloriesBurned", r.caloriesBurned)
-                put("dateString", r.dateString)
-                put("sessionUuid", r.sessionUuid)
-                put("targetType", r.targetType)
-                put("targetValue", r.targetValue)
-                put("steps", r.steps)
-                put("avgPace", r.avgPace)
-                put("trackingSource", r.trackingSource)
-                put("routeCoordinatesJson", r.routeCoordinatesJson)
-            }
-            array.put(obj)
+            array.put(recordToJson(r))
         }
         prefs.edit().putString("key_activity_session_records", array.toString()).apply()
     }

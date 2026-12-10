@@ -141,6 +141,37 @@ fun rememberDarkMapColorFilter(): ColorMatrixColorFilter {
 }
 
 /**
+ * Applies dark/light tile tinting, loading tile colors (to prevent white flashes while panning),
+ * and high-contrast route polyline colors without inverting route overlays or markers.
+ */
+private fun applyOsmMapTheme(
+    mapView: MapView,
+    isDark: Boolean,
+    darkMapColorFilter: ColorMatrixColorFilter,
+    routePolyline: Polyline?,
+    guidePolyline: Polyline?
+) {
+    val bgColor = if (isDark) AndroidColor.parseColor("#121619") else AndroidColor.parseColor("#F1F5F9")
+    val lineColor = if (isDark) AndroidColor.parseColor("#1E2429") else AndroidColor.parseColor("#CBD5E1")
+
+    mapView.setBackgroundColor(bgColor)
+    mapView.overlayManager.tilesOverlay.apply {
+        setColorFilter(if (isDark) darkMapColorFilter else null)
+        loadingBackgroundColor = bgColor
+        loadingLineColor = lineColor
+    }
+
+    routePolyline?.outlinePaint?.apply {
+        color = if (isDark) AndroidColor.parseColor("#34D399") else AndroidColor.parseColor("#059669")
+        strokeWidth = 11f
+    }
+    guidePolyline?.outlinePaint?.apply {
+        color = if (isDark) AndroidColor.parseColor("#FB923C") else AndroidColor.parseColor("#EA580C")
+        strokeWidth = 7.5f
+    }
+}
+
+/**
  * Interactive OpenStreetMap (osmdroid) Map View Component.
  * Supports smooth gesture controls, high-DPI retina scaling, live breadcrumb polyline,
  * directional heading cursor, target markers, and fullscreen expansion.
@@ -323,12 +354,24 @@ fun OsmMapViewContent(
                     targetMarkerRef.value = targetM
                     riderMarkerRef.value = riderM
 
+                    applyOsmMapTheme(
+                        mapView = this,
+                        isDark = isDark,
+                        darkMapColorFilter = darkMapColorFilter,
+                        routePolyline = polyline,
+                        guidePolyline = guidePolyline
+                    )
+
                     onMapViewReady(this)
                 }
             },
             update = { mapView ->
-                mapView.overlayManager.tilesOverlay.setColorFilter(
-                    if (isDark) darkMapColorFilter else null
+                applyOsmMapTheme(
+                    mapView = mapView,
+                    isDark = isDark,
+                    darkMapColorFilter = darkMapColorFilter,
+                    routePolyline = routePolylineRef.value,
+                    guidePolyline = targetGuidePolylineRef.value
                 )
 
                 val targetLat = telemetry.targetLatitude

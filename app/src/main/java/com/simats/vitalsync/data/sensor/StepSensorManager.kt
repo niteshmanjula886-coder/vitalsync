@@ -68,6 +68,7 @@ class StepSensorManager private constructor(context: Context) : SensorEventListe
     // Server sync callback
     var onStepThresholdReached: ((steps: Int, distanceKm: Float, calories: Int) -> Unit)? = null
     private var lastSyncedSteps = 0
+    private var lastSyncedTimestampMs = 0L
 
     // External offset to prevent step count from dropping below database records
     private var baselineManualOffset = 0
@@ -276,8 +277,12 @@ class StepSensorManager private constructor(context: Context) : SensorEventListe
     }
 
     private fun checkSyncThreshold(steps: Int) {
-        if (steps - lastSyncedSteps >= 25) {
+        val now = System.currentTimeMillis()
+        val deltaSteps = steps - lastSyncedSteps
+        val elapsedMs = now - lastSyncedTimestampMs
+        if (deltaSteps >= 10 || (deltaSteps > 0 && elapsedMs >= 15_000L)) {
             lastSyncedSteps = steps
+            lastSyncedTimestampMs = now
             scope.launch {
                 try {
                     onStepThresholdReached?.invoke(steps, _liveDistanceKm.value, _liveCalories.value)
@@ -290,8 +295,9 @@ class StepSensorManager private constructor(context: Context) : SensorEventListe
 
     fun forceFlushSync() {
         val current = _liveSteps.value
-        if (current > 0) {
+        if (current > 0 && current != lastSyncedSteps) {
             lastSyncedSteps = current
+            lastSyncedTimestampMs = System.currentTimeMillis()
             onStepThresholdReached?.invoke(current, _liveDistanceKm.value, _liveCalories.value)
         }
     }

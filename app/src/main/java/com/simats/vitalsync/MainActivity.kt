@@ -389,6 +389,7 @@ class MainActivity : ComponentActivity() {
                 val activityStepGoalState by activityViewModel.stepGoalState.collectAsState()
                 val activitySessionsState by activityViewModel.sessionsState.collectAsState()
                 var activeVitalSheet by remember { mutableStateOf<VitalReadingType?>(null) }
+                var showCameraPpgSheet by remember { mutableStateOf(false) }
 
                 // Current logged-in user (observed reactively across login, signup, profile updates, and logout)
                 val currentUser by authViewModel.currentUser.collectAsState()
@@ -780,7 +781,7 @@ class MainActivity : ComponentActivity() {
                     else -> 8000
                 }
 
-                // Auto-sync step milestones with backend
+                // Auto-sync step milestones with backend and flush immediately on launch/resume
                 LaunchedEffect(currentEmail, effectiveGoal) {
                     if (currentEmail.isNotBlank()) {
                         stepSensorManager.onStepThresholdReached = { steps, dist, cal ->
@@ -793,6 +794,23 @@ class MainActivity : ComponentActivity() {
                                 activeMinutes = steps / 100
                             )
                         }
+                        stepSensorManager.forceFlushSync()
+                    }
+                }
+
+                val appLifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+                DisposableEffect(appLifecycleOwner, currentEmail) {
+                    val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                        if (currentEmail.isNotBlank() &&
+                            (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE ||
+                                event == androidx.lifecycle.Lifecycle.Event.ON_STOP)
+                        ) {
+                            stepSensorManager.forceFlushSync()
+                        }
+                    }
+                    appLifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose {
+                        appLifecycleOwner.lifecycle.removeObserver(observer)
                     }
                 }
 
@@ -2471,6 +2489,10 @@ class MainActivity : ComponentActivity() {
                                         activeVitalSheet = VitalReadingType.HEART_RATE
                                     },
                                     onReadingReviewClick = { currentScreen = ScreenState.READING_REVIEW },
+                                    onCameraMeasureClick = {
+                                        vitalsViewModel.resetManualLogState()
+                                        showCameraPpgSheet = true
+                                    },
                                     onWatchBpmSynced = { reading ->
                                         val uid = currentUser?.id ?: profileState.userId.takeIf { it > 0 } ?: 1
                                         val srcLabel = reading.sourcePackageName ?: "Health Connect"
@@ -2617,7 +2639,9 @@ class MainActivity : ComponentActivity() {
                                             steps = steps,
                                             avgPace = pace,
                                             trackingSource = "gps",
-                                            routeCoordinatesJson = routeJson
+                                            routeCoordinatesJson = routeJson,
+                                            weatherSnapshot = com.simats.vitalsync.data.sensor.OpenMeteoWeatherService.getCachedWeather(applicationContext),
+                                            airQualitySnapshot = com.simats.vitalsync.data.sensor.OpenMeteoWeatherService.getCachedAirQuality(applicationContext)
                                         )
                                         repository.saveActivitySessionRecord(record)
                                         nutritionRefreshTrigger++
@@ -2688,7 +2712,9 @@ class MainActivity : ComponentActivity() {
                                             steps = steps,
                                             avgPace = pace,
                                             trackingSource = "gps",
-                                            routeCoordinatesJson = routeJson
+                                            routeCoordinatesJson = routeJson,
+                                            weatherSnapshot = com.simats.vitalsync.data.sensor.OpenMeteoWeatherService.getCachedWeather(applicationContext),
+                                            airQualitySnapshot = com.simats.vitalsync.data.sensor.OpenMeteoWeatherService.getCachedAirQuality(applicationContext)
                                         )
                                         repository.saveActivitySessionRecord(record)
                                         nutritionRefreshTrigger++
@@ -2744,7 +2770,9 @@ class MainActivity : ComponentActivity() {
                                             targetValue = targetVal,
                                             steps = steps,
                                             avgPace = pace,
-                                            trackingSource = "gps"
+                                            trackingSource = "gps",
+                                            weatherSnapshot = com.simats.vitalsync.data.sensor.OpenMeteoWeatherService.getCachedWeather(applicationContext),
+                                            airQualitySnapshot = com.simats.vitalsync.data.sensor.OpenMeteoWeatherService.getCachedAirQuality(applicationContext)
                                         )
                                         repository.saveActivitySessionRecord(record)
                                         nutritionRefreshTrigger++
@@ -3251,10 +3279,14 @@ class MainActivity : ComponentActivity() {
                             email = currentEmail.ifBlank { null },
                             onSuccess = {
                                 activeVitalSheet = null
+                                showCameraPpgSheet = false
                                 Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
                                 if (currentEmail.isNotBlank()) {
                                     heartRateViewModel.fetchAnalytics(currentEmail, uid)
                                     profileViewModel.fetchWeeklyHealthReport(email = currentEmail)
+                                }
+                                if (hr != null) {
+                                    vitalsViewModel.fetchHrDetails(userId = uid, email = currentEmail.ifBlank { null })
                                 }
                                 aiViewModel.fetchDynamicAiInsight(
                                     userId = uid,
@@ -3315,6 +3347,28 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                         else -> Unit
+                    }
+
+                    if (showCameraPpgSheet) {
+                        com.simats.vitalsync.ui.vitals.CameraPpgHeartRateSheet(
+                            isSaving = manualLogState.isSaving,
+                            serverError = manualLogState.errorMessage,
+                            onDismiss = {
+                                vitalsViewModel.resetManualLogState()
+                                showCameraPpgSheet = false
+                            },
+                            onSaveReading = { measuredBpm ->
+                                submitSingleVital(
+                                    measuredBpm,
+                                    null,
+                                    null,
+                                    null,
+                                    "camera_ppg",
+                                    "On-device CameraX PPG spot-check",
+                                    "Camera heart rate logged ($measuredBpm BPM)"
+                                )
+                            }
+                        )
                     }
                 }
             }

@@ -377,6 +377,22 @@ fun ViewHistoryScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (record.weatherSnapshot != null) {
+                                    Spacer(modifier = Modifier.height(5.dp))
+                                    ActivityWeatherInlineChip(
+                                        activityType = record.activityType,
+                                        weather = record.weatherSnapshot,
+                                        isDark = isDark
+                                    )
+                                }
+                                if (record.airQualitySnapshot != null) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    ActivityAirQualityInlineChip(
+                                        activityType = record.activityType,
+                                        airQuality = record.airQualitySnapshot,
+                                        isDark = isDark
+                                    )
+                                }
                             }
                         }
 

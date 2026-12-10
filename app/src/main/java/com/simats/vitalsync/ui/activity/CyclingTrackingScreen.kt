@@ -214,6 +214,16 @@ fun CyclingTrackingScreen(
 
     var isMapFullscreen by remember { mutableStateOf(false) }
     var currentMapZoom by remember { mutableDoubleStateOf(17.0) }
+    val (weatherSnapshot, isWeatherLoading) = rememberActivityWeather(
+        context = context,
+        latitude = telemetry.currentLatitude,
+        longitude = telemetry.currentLongitude
+    )
+    val (airQualitySnapshot, isAirQualityLoading) = rememberActivityAirQuality(
+        context = context,
+        latitude = telemetry.currentLatitude,
+        longitude = telemetry.currentLongitude
+    )
 
     // Compass and Rotation Sensor Listener for Directional Heading Marker
     val currentTelemetry by rememberUpdatedState(telemetry)
@@ -519,7 +529,9 @@ fun CyclingTrackingScreen(
                 targetValue = targetVal,
                 steps = steps,
                 avgPace = pace,
-                trackingSource = "gps"
+                trackingSource = "gps",
+                weatherSnapshot = weatherSnapshot ?: com.simats.vitalsync.data.sensor.OpenMeteoWeatherService.getCachedWeather(context),
+                airQualitySnapshot = airQualitySnapshot ?: com.simats.vitalsync.data.sensor.OpenMeteoWeatherService.getCachedAirQuality(context)
             )
             repository.saveActivitySessionRecord(record)
         }
@@ -1434,7 +1446,18 @@ fun CyclingTrackingScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(14.dp))
+
+                ActivityWeatherBanner(
+                    activityMode = "Cycling",
+                    weather = weatherSnapshot,
+                    isLoading = isWeatherLoading,
+                    isDark = isDark,
+                    airQuality = airQualitySnapshot,
+                    isAirQualityLoading = isAirQualityLoading
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
 
                 // Live Target Tracking Progress Card
                 Card(
