@@ -273,7 +273,7 @@ fun CyclingTrackingScreen(
 
                     // Directly update rider marker on osmdroid MapView without recomposing the 2800-line screen
                     riderMarkerRef.value?.let { riderM ->
-                        riderM.rotation = internalSmoothed
+                        riderM.rotation = toOsmdroidMarkerRotation(internalSmoothed)
                         mapViewRef?.invalidate()
                     }
                     if (kotlin.math.abs(smoothedMarkerHeading - internalSmoothed) > 4.0f) {

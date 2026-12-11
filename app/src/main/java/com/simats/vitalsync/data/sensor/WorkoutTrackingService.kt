@@ -372,7 +372,7 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
                     it.copy(
                         currentLatitude = location.latitude,
                         currentLongitude = location.longitude,
-                        currentBearing = if (location.hasBearing()) location.bearing else it.currentBearing,
+                        currentBearing = resolveMovingBearing(location, it.currentBearing),
                         gpsAccuracyMeters = accuracy,
                         gpsSignalStatus = newStatus,
                         currentSpeedKmH = 0.0f
@@ -393,7 +393,7 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
                     it.copy(
                         currentLatitude = location.latitude,
                         currentLongitude = location.longitude,
-                        currentBearing = if (location.hasBearing()) location.bearing else it.currentBearing,
+                        currentBearing = resolveMovingBearing(location, it.currentBearing),
                         gpsAccuracyMeters = accuracy,
                         gpsSignalStatus = newStatus,
                         currentSpeedKmH = 0.0f
@@ -568,7 +568,7 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
 
         val lat = latestLoc?.latitude ?: current.currentLatitude
         val lng = latestLoc?.longitude ?: current.currentLongitude
-        val bearing = if (latestLoc?.hasBearing() == true) latestLoc.bearing else current.currentBearing
+        val bearing = resolveMovingBearing(latestLoc, current.currentBearing)
 
         val routeSnapshot = synchronized(activeRoutePoints) {
             activeRoutePoints.toList()
@@ -653,6 +653,12 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
                 isTargetReached = false
             )
         }
+    }
+
+    private fun resolveMovingBearing(location: Location?, fallbackBearing: Float): Float {
+        if (location == null || !location.hasBearing()) return fallbackBearing
+        val speedMps = if (location.hasSpeed()) location.speed else 0f
+        return if (speedMps >= 0.6f) location.bearing else fallbackBearing
     }
 
     private fun applyTargetProgress(state: WorkoutTelemetry, currentLocation: Location): WorkoutTelemetry {
@@ -841,7 +847,7 @@ class WorkoutTrackingService(context: Context) : ContextWrapper(context.applicat
 
         val lat = latestLoc?.latitude ?: current.currentLatitude
         val lng = latestLoc?.longitude ?: current.currentLongitude
-        val bearing = if (latestLoc?.hasBearing() == true) latestLoc.bearing else current.currentBearing
+        val bearing = resolveMovingBearing(latestLoc, current.currentBearing)
 
         val routeSnapshot = synchronized(activeRoutePoints) {
             activeRoutePoints.toList()

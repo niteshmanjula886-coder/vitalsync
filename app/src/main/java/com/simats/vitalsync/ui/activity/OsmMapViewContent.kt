@@ -337,7 +337,7 @@ fun OsmMapViewContent(
                     val riderM = Marker(this).apply {
                         icon = ContextCompat.getDrawable(ctx, R.drawable.ic_rider_marker)
                         setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                        rotation = smoothedMarkerHeading
+                        rotation = toOsmdroidMarkerRotation(smoothedMarkerHeading)
                         setOnMarkerClickListener { _, _ -> true }
                     }
 
@@ -434,7 +434,7 @@ fun OsmMapViewContent(
                 riderMarkerRef.value?.let { riderM ->
                     if (currentGeoPoint != null) {
                         riderM.position = currentGeoPoint
-                        riderM.rotation = smoothedMarkerHeading
+                        riderM.rotation = toOsmdroidMarkerRotation(smoothedMarkerHeading)
                         riderM.setVisible(true)
                         riderM.closeInfoWindow()
 
@@ -919,6 +919,15 @@ fun fitMapToPoints(mapView: MapView?, p1: GeoPoint, p2: GeoPoint) {
     } else {
         mapView.post { applyFit() }
     }
+}
+
+/**
+ * osmdroid Marker.setRotation() negates mBearing internally (pOrientation = -mapOrientation - mBearing).
+ * Negating the clockwise compass/GPS heading ensures a 0-degree North-up arrow points forward.
+ */
+fun toOsmdroidMarkerRotation(compassHeadingDeg: Float): Float {
+    val normalized = ((compassHeadingDeg % 360f) + 360f) % 360f
+    return if (normalized == 0f) 0f else -normalized
 }
 
 fun calculateBearing(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {

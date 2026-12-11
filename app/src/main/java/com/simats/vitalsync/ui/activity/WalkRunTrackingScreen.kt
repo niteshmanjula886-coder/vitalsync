@@ -284,7 +284,7 @@ fun WalkRunTrackingScreen(
                     lastUpdateMs = now
 
                     riderMarkerRef.value?.let { riderM ->
-                        riderM.rotation = internalSmoothed
+                        riderM.rotation = toOsmdroidMarkerRotation(internalSmoothed)
                         mapViewRef?.invalidate()
                     }
                     if (kotlin.math.abs(smoothedMarkerHeading - internalSmoothed) > 4.0f) {
